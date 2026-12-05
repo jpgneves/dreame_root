@@ -266,3 +266,22 @@ def test_only_get_starts_the_camera(tls_files, tmp_path, method, name):
                     await until(lambda: len(monitors(seen)) == 2)
                     bot.cancel()
     run(go())
+
+
+def test_cancel_during_monitor_start_still_sends_monitor_end(tls_files, tmp_path):
+    async def go():
+        async with app_ctx(tls_files, tmp_path, camera_pin=PIN, rt_url="http://127.0.0.1:9/live.flv") as (app, c, _, _):
+            cam = app.camera
+            task = asyncio.create_task(cam.open_viewer())
+            cmd = await ctrl(c)
+            await reply(c, cmd["id"], {"code": 2, "out": []})  # PIN unlock
+            cmd = await ctrl(c)
+            assert op(cmd)[1]["operation"] == "start"  # never answered: the viewer request goes away meanwhile
+            task.cancel()
+            cmd = await ctrl(c)
+            assert op(cmd)[1]["operation"] == "end"  # the robot may have started anyway (R8)
+            await reply(c, cmd["id"], {"code": 0, "out": []})
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert cam.viewers == 0 and cam._rt is None and cam._keep is None
+    run(go())

@@ -36,6 +36,12 @@ CORE = tuple(PROPERTIES[n] for n in (
     "first_cleaning_date", "total_cleaning_time", "cleaning_count", "total_cleaned_area", "total_runtime",
     "self_wash_base_status",
 ))
+# EXTRAS §4.5: read at connect for the discovery sensors and the voice-pack state; kept out of CORE,
+# which is all the unauthenticated /api/state shows.
+EXTRA = tuple(PROPERTIES[n] for n in (
+    "schedule", "second_cleaning_status", "add_cleaning_area_status", "add_cleaning_area_result",
+    "voice_packet_id", "voice_change_status",
+))
 
 
 
@@ -198,8 +204,9 @@ class Robot:
         try:
             items = await self.get_properties(CORE)
             log.info("core properties read: %d values", len(items))
+            await self.get_properties(EXTRA)
         except (RobotOffline, RobotError, TimeoutError, Denied) as e:
-            log.warning("core property read failed: %s", type(e).__name__)
+            log.warning("core or extras property read failed: %s", type(e).__name__)
 
     def _on_publish(self, topic, payload):
         parts = topic.split("/")

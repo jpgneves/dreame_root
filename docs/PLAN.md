@@ -151,3 +151,7 @@ Path: robot mic (intercom audio, VIDEO.md) → speech-to-text → conversation a
 - Triggers: a HA button/service `assistant_listen` (push-to-talk), and later the robot's own wake word if its voice-assistant property can be reused locally (open question).
 - Privacy: audio only leaves the house if the user picks a cloud agent; say so in the README.
 - Never stored by default; `assistant_keep_audio: false`.
+
+## 10. App extras and voice (EXTRAS.md)
+
+`docs/EXTRAS.md` specifies the features users of the reference add-on rely on: the `/api/extras/*` endpoints (extra zone, obstacle ignore, schedules), extra discovery entities (mop again, skip area, find pet, test sound, schedules, extra-zone and second-clean status, voice-pack select), local voice packs, `/api/say` and the push-to-talk `/api/assistant`. Build it after slice 13, in the five slices listed at its end; slices 4 and 5 are live-tested only against an external hub, because the in-repo hub has no `POST /talk`. For the assistant it specifies the request-driven design the current HA consumer uses (STT, agent and TTS entity ids in each request); the pipeline options of §9 stay future work. Not ported: everything on siid 99 in the reference (pair station, self-checks, log upload; R12) and reading the robot's Wi-Fi list (it would make the add-on request saved Wi-Fi passwords).

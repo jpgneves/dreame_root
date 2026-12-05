@@ -94,7 +94,8 @@ async def remux(src, dst, offset):
             "-i", str(src), "-c:v", "copy", "-bsf:v", f"setts=ts=N/({FPS}*TB)",
             "-output_ts_offset", f"{offset:.3f}", "-f", "mpegts", str(dst)]
     proc = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.DEVNULL,
-                                                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+                                                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+                                                env=child_env())
     _, err = await proc.communicate()
     if proc.returncode != 0:
         raise ClipFailed(f"ffmpeg exit {proc.returncode}: {err.decode(errors='replace')[-200:]}")
@@ -102,6 +103,11 @@ async def remux(src, dst, offset):
 
 def _code(result):
     return result.get("code", 0) if isinstance(result, dict) else 0
+
+
+def child_env():
+    """The environment of an ffmpeg child: PATH only, so SUPERVISOR_TOKEN (EXTRAS §2.6) is never inherited."""
+    return {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
 
 
 class Camera:
@@ -112,6 +118,7 @@ class Camera:
         self.viewers = 0
         self._rt_lock = asyncio.Lock()
         self._rt = None  # (session, extra fields) of the open monitor
+        self._exclusive = False  # the open monitor belongs to an exclusive viewer (say, assistant): no one joins
         self._keep = None
         self.live = store.root / "live"
         self.segments = []  # [(seq, seconds)], oldest first
@@ -187,13 +194,18 @@ class Camera:
 
     # real time (VIDEO §5.7)
 
-    async def open_viewer(self):
+    async def open_viewer(self, exclusive=False):
+        """Count one viewer, starting the monitor for the first. Returns the session. exclusive: refuse to share."""
         async with self._rt_lock:
             if self.running:
                 raise Busy("near-live clips are running")
+            if exclusive and self.viewers:
+                raise Busy("real-time video is open")
+            if self._exclusive:
+                raise Busy("an audio operation is using the camera")
             self.viewers += 1
             if self.viewers > 1:
-                return
+                return self._rt[0]
             try:
                 session = new_session()
                 await self.unlock(session)
@@ -207,11 +219,13 @@ class Camera:
                     raise ClipFailed(f"monitor start answered code {_code(result)!r:.16}")
             except BaseException as e:
                 self.viewers -= 1  # or later viewers would skip the start
-                if isinstance(e, TimeoutError) and self._rt is not None:
+                if isinstance(e, (TimeoutError, asyncio.CancelledError)) and self._rt is not None:
                     await self._monitor_end()  # the robot may have started anyway: never leave it encoding (R8)
                 self._rt = None
                 raise
+            self._exclusive = exclusive
             self._keep = asyncio.get_running_loop().create_task(self._keep_alive(session))
+            return session
 
     async def close_viewer(self):
         async with self._rt_lock:
@@ -221,7 +235,12 @@ class Camera:
             if self.viewers == 0:
                 await self._monitor_end()
 
+    async def intercom(self, session, operation, **fields):
+        """EXTRAS §6.3: intercom start/end inside a monitor session. Unlike monitor start, no token fields."""
+        return await self._act(1, 1, {"operType": "intercom", "operation": operation, **fields, "session": session})
+
     async def _monitor_end(self):
+        self._exclusive = False  # every teardown (close_viewer, stop, a failed start) comes through here
         if self._keep is not None:
             self._keep.cancel()
             self._keep = None
@@ -246,8 +265,9 @@ class Camera:
             if not (isinstance(out, list) and out and isinstance(out[0], dict) and out[0].get("value") == "ok"):
                 log.warning("keep-alive reply not ok: %.80r", result)
 
-    async def _upstream(self):
-        """Connect to the hub and read its response head. Returns (status, reader, writer)."""
+    async def _upstream(self, read_timeout=None):
+        """Connect to the hub and read its response head within read_timeout (default RT_READ_TIMEOUT).
+        Returns (status, reader, writer)."""
         # inferred: a plain HTTP/1.1 GET with Connection: close; the spec gives only the timeouts
         u = urlsplit(self.rt_url)
         reader, writer = await asyncio.wait_for(asyncio.open_connection(u.hostname, u.port or 80),
@@ -255,7 +275,8 @@ class Camera:
         try:
             target = (u.path or "/") + (f"?{u.query}" if u.query else "")
             writer.write(f"GET {target} HTTP/1.1\r\nHost: {u.netloc}\r\nConnection: close\r\n\r\n".encode())
-            head = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), RT_READ_TIMEOUT)).decode("latin-1")
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), read_timeout or RT_READ_TIMEOUT)
+            head = head.decode("latin-1")
             status = int(head.split(" ", 2)[1])
             if "transfer-encoding:" in head.lower():
                 # shortcut: our hub streams close-delimited; add chunked decoding if another hub needs it

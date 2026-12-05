@@ -8,7 +8,7 @@ This project is not affiliated with MOVA or Dreame. Use it at your own risk.
 
 ## Status
 
-Version 0.1.6. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
+Version 0.1.7. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
 
 Checked on the real robot, with its internet access blocked:
 
@@ -22,8 +22,12 @@ Checked on the real robot, with its internet access blocked:
 - Station commands: auto-empty, mop wash pause and resume, mop drying start and stop, dust bag drying stop.
 - Remote control moves the robot off the dock, and it returns to base afterwards.
 - Stopping the add-on and going back to another setup works.
+- Schedules: create, edit, enable and delete from Home Assistant. The robot merges one written entry by id and keeps the others.
+- Extra buttons and sensors: voice test sound, schedule list, extra zone and second clean status.
+- Voice packs: the add-on serves a pack from `/share` and the robot installs it.
+- The robot speaks a text sent from Home Assistant, and a push-to-talk assistant records from its microphone and answers through its speaker. Both need the external hub.
 
-Not tested live: resetting a consumable, because it cannot be undone. It goes through the same command path as the settings above.
+Not tested live: resetting a consumable, because it cannot be undone. It goes through the same command path as the settings above. Mop again, skip current area and find pet also wait for a live test: mop again needs a finished clean with dirty areas, and the other two move the robot.
 
 ## What you need
 

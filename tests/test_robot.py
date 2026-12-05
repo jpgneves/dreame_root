@@ -266,7 +266,7 @@ def test_properties_changed_updates_cache(tls_files, tmp_path):
 
 
 def test_core_poll_after_connect_and_dev_start(tls_files, tmp_path):
-    from mova_local.robot import CORE
+    from mova_local.robot import CORE, EXTRA
 
     async def go():
         b = Broker(DID)
@@ -282,8 +282,14 @@ def test_core_poll_after_connect_and_dev_start(tls_files, tmp_path):
                 seen += [(p["siid"], p["piid"]) for p in cmd["params"]]
                 await reply(c, cmd["id"], items_for(cmd, values))
             assert seen == list(CORE)
+            cmd = await ctrl(c)  # EXTRAS §4.5: the extras list, read right after the core
+            assert [(p["siid"], p["piid"]) for p in cmd["params"]] == list(EXTRA) == \
+                [(8, 2), (27, 8), (27, 10), (27, 11), (7, 2), (7, 3)]
+            await reply(c, cmd["id"], items_for(cmd, {k: 1 for k in EXTRA}))
             await asyncio.sleep(0.05)
             assert robot.state()["properties"]["3.1"] == 77
+            assert all(k in robot.cache for k in EXTRA)
+            assert not {f"{s}.{p}" for s, p in EXTRA} & set(robot.state()["properties"])  # not on /api/state
             await c.publish(PAIR, dumps({"id": 9, "data": {"method": "dev_start", "params": {}}}))
             assert (await c.recv()).topic == RESULT
             assert (await ctrl(c))["params"][0]["siid"] == CORE[0][0]  # read again after dev_start

@@ -18,6 +18,15 @@ UID = "uid-placeholder-77"  # placeholder for the robot's old account uid
 MODEL = "mova.vacuum.r2582a"
 
 
+@pytest.fixture(autouse=True)
+def voice_folder(tmp_path_factory, monkeypatch):
+    """Every test gets its own empty voice folder: no test reads the real /share."""
+    from mova_local import voices
+    folder = tmp_path_factory.mktemp("voices")
+    monkeypatch.setattr(voices, "FOLDER", folder)
+    return folder
+
+
 @pytest.fixture(scope="session")
 def tls_files(tmp_path_factory):
     openssl = shutil.which("openssl")

@@ -1,6 +1,6 @@
 # Kept flat (one "key: value" per line, values quoted) so tests/test_addon_packaging.py can read it without a YAML library.
 name: "MOVA Local"
-version: "0.1.6"
+version: "0.1.7"
 slug: "mova_local"
 description: "Local stand-in for the MOVA cloud: robot MQTT broker, integration API and uploads"
 arch:
@@ -13,9 +13,13 @@ init: false
 ingress: true
 ingress_port: 8099
 panel_icon: "mdi:robot-vacuum"
+# SUPERVISOR_TOKEN for /api/say: TTS from Home Assistant core (EXTRAS §2.6)
+homeassistant_api: true
 # TLS chain and key are user-supplied files under /ssl (PLAN 6)
 map:
   - "ssl:ro"
+  # voice packs and their catalogue: /share/mova-voices (EXTRAS §5.1)
+  - "share:ro"
 # 8099 (web_port) is ingress only on purpose: its debug endpoint has no auth and must stay off the LAN
 ports:
   "19974/tcp": 19974

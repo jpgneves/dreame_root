@@ -16,6 +16,16 @@ The robot only accepts a certificate chain that leads to the vendor's root, so a
 
 The add-on mounts `/ssl` read-only.
 
+## Voice packs (optional)
+
+Put the pack files (`<ID>.pack`) and the vendor's sound-package list as `catalog.json` in `/share/mova-voices/`. The add-on mounts `/share` read-only. The "Voice pack" select appears when the catalogue lists at least one pack whose file is there, and installs only while the robot is docked. The robot downloads the pack from the upload port, so `device_ip` must be set.
+
+## Speaking through the robot (optional)
+
+`POST /api/say` with `{"message": "..."}` (optional `engine`, a `tts.*` entity, default `tts.piper`, and `language`) has Home Assistant speak the text through the robot's speaker. The add-on gets the audio from Home Assistant through its API access. Playing it needs real-time video (`rt_url`, `camera_pin`) and a hub that serves `POST /talk` next to `/live.flv`. The hub in this repository does not serve `/talk` yet. A say is refused while a live viewer or the near-live clips are running.
+
+`POST /api/assistant` with `{"stt": "stt.x", "agent": "conversation.x", "tts": "tts.x"}` (optional `seconds`, `language` and `voice`) records a few seconds from the robot's microphone, sends them to the speech-to-text engine and the conversation agent, and speaks the reply the same way. It needs the same hub.
+
 ## Required options
 
 - `advertise_host`: the IP address of your Home Assistant host (`<HA_IP>`), as the robot sees it.

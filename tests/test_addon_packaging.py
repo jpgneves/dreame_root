@@ -1,5 +1,6 @@
 """addon/config.yaml must match mova_local/config.py option for option (names, types, defaults) and keep 8099 off the host."""
 import dataclasses
+import itertools
 from pathlib import Path
 
 from mova_local.config import Config
@@ -82,3 +83,20 @@ def test_addon_header():
     assert blocks["slug"] == "mova_local" and f'version = "{blocks["version"]}"' in pyproject  # one version for both
     assert blocks["boot"] == "manual" and blocks["startup"] == "application" and blocks["init"] is False
     assert "host_network" not in blocks
+
+
+def test_map_is_read_only():
+    lines = CONFIG_YAML.read_text().splitlines()
+    block = itertools.takewhile(lambda ln: ln.startswith(" "), lines[lines.index("map:") + 1:])
+    assert [ln.strip() for ln in block if ln.strip().startswith("- ")] == ['- "ssl:ro"', '- "share:ro"']  # EXTRAS §5.1
+
+
+def test_home_assistant_api_for_say():
+    assert _blocks()["homeassistant_api"] is True  # EXTRAS §2.6: SUPERVISOR_TOKEN for /api/say
+
+
+def test_cmd_keeps_the_supervisor_environment():
+    # observed live 05/12: without with-contenv, SUPERVISOR_TOKEN is missing and /api/say answers 500
+    text = (CONFIG_YAML.parent / "Dockerfile").read_text()
+    cmd = [l for l in text.splitlines() if l.startswith("CMD ")]
+    assert cmd == ['CMD ["/usr/bin/with-contenv", "python3", "-m", "mova_local", "/data/options.json", "/data"]']

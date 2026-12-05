@@ -5,7 +5,7 @@ import signal
 import sys
 from types import SimpleNamespace
 
-from . import cloud_api, config, httpd, uploads, web
+from . import cloud_api, config, extras, httpd, say, uploads, voices, web
 from .camera import Camera
 from .discovery import Discovery
 from .broker import Broker, tls_context
@@ -37,17 +37,20 @@ async def start(cfg, root, host=None):
     app.uploads = await uploads.serve(host, cfg.upload_http_port, uploads.Uploads(store, cfg.device_ip))  # plain HTTP (PROTOCOL §6)
     # the debug endpoint gets robot.call with the DEBUG origin fixed here, never the broker (RULES §4).
     # inferred: a debug get is one raw call (no blocks of 12, no cache update, no push to the integration)
+    app.extras = extras.Extras(robot, store)
+    app.say = say.Say(camera)
     app.web = await web.serve(host, cfg.web_port, robot.state,
                               lambda method, params: robot.call(method, params, web.COMMAND_TIMEOUT, DEBUG),
-                              camera)
+                              camera, app.extras, app.say)
     app.discovery = None
     if cfg.mqtt_host:  # RULES §2: empty = no discovery entities
-        app.discovery = Discovery(cfg, broker, robot, store)
+        app.discovery = Discovery(cfg, broker, robot, store, app.extras, voices.Voices(robot, cfg))
         app.discovery.start()
     return app
 
 
 async def stop(app):
+    await app.say.stop()  # its shielded intercom end and viewer close run before the camera stops
     await app.camera.stop()  # before the broker: its final interupt must still reach the robot (R8)
     if app.discovery is not None:
         await app.discovery.stop()

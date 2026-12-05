@@ -2,11 +2,13 @@
 
 PUT/POST under a known prefix streams to `<target>.part` in 64 KiB pieces, then renames it (atomic).
 Every other method gets 200 "ok" with Allow: the robot probes first and gives up on a 405.
+GET and HEAD under /voice/ are the voice-pack file route (EXTRAS §5.1), matched before that answer.
 """
+import asyncio
 import logging
 import os
 
-from . import httpd
+from . import httpd, voices
 from .broker import _peer_ip
 
 log = logging.getLogger(__name__)
@@ -20,9 +22,11 @@ class Uploads:
     def __init__(self, store, device_ip=""):
         self.store = store
         self.device_ip = device_ip
-        self._warned = False
+        self._warned = self._voice_warned = False
 
     async def handle(self, req):
+        if req.method in ("GET", "HEAD") and (req.path + "/").startswith("/voice/"):
+            return await self._voice(req)
         if req.method not in ("PUT", "POST"):
             return 200, "ok", {"Allow": ALLOW}
         if self.device_ip:
@@ -57,6 +61,35 @@ class Uploads:
             raise
         log.info("upload stored under %s (%d bytes)", prefix, size)  # R6: the object name carries the DID
         return 200, "ok", {}
+
+    async def _voice(self, req):
+        """EXTRAS §5.1/§2.2: one pack file, to device_ip only. Off (403) while device_ip is empty.
+        Only a pack the catalogue lists and whose size and MD5 match it is served."""
+        if not self.device_ip and not self._voice_warned:
+            self._voice_warned = True
+            log.warning("device_ip not set: voice pack files are not served")
+        device = _peer_ip(self.device_ip) if self.device_ip else None  # an unparseable device_ip refuses all
+        if device is None or _peer_ip(req.peer or "") != device:
+            return 403, "forbidden", {}
+        name = req.path[len("/voice/"):]
+        entry = voices.pack_file(name) and next((e for e in voices.catalogue() if f"{e['key']}.pack" == name), None)
+        opened = entry and await asyncio.to_thread(voices.open_pack, entry)  # the checked descriptor is the one served
+        if not opened:
+            return 404, "not found", {}
+        f, size = opened
+        left = size
+
+        async def read():
+            nonlocal left
+            piece = await asyncio.to_thread(f.read, min(httpd.CHUNK, left)) if left else b""
+            left -= len(piece)
+            return piece
+
+        async def close():
+            f.close()
+        log.info("voice pack %s served (%d bytes)", name, size)  # R6: never the peer address
+        # httpd.Stream sends no length and ends the body by closing, so the route sets Content-Length itself
+        return 200, httpd.Stream(read, close), {"Content-Type": "application/octet-stream", "Content-Length": str(size)}
 
 
 async def serve(host, port, uploads):

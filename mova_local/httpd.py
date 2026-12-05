@@ -21,8 +21,8 @@ BODY_TIMEOUT = 120.0  # inferred: seconds without a body byte before an upload i
 JSON_BODY_MAX = 1024 * 1024  # inferred: API bodies are small JSON or form text
 CHUNK = 64 * 1024
 REASONS = {100: "Continue", 200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found",
-           405: "Method Not Allowed", 409: "Conflict", 413: "Payload Too Large", 500: "Internal Server Error",
-           502: "Bad Gateway", 503: "Service Unavailable"}
+           405: "Method Not Allowed", 409: "Conflict", 413: "Payload Too Large", 415: "Unsupported Media Type", 500: "Internal Server Error",
+           502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout"}
 
 
 class BadRequest(Exception):

@@ -15,6 +15,20 @@ BASE = f"mova_local/{DID}"
 SENSOR_CFG = f"homeassistant/sensor/mova_local_{DID}_antiscalant/config"
 BUTTON_CFG = f"homeassistant/button/mova_local_{DID}_reset_antiscalant/config"
 PRESS = f"{BASE}/button/reset_antiscalant/press"
+NEW_BUTTONS = ("voice_test_sound", "find_pet", "mop_again_dirty_areas", "cancel_mop_again", "skip_current_area")
+NEW_SENSORS = ("schedules", "extra_zone_status", "second_clean_status")
+
+
+def all_configs(did=DID):
+    """The antiscalant pair plus the EXTRAS §4 buttons and sensors."""
+    return ({f"homeassistant/sensor/mova_local_{did}_antiscalant/config",
+             f"homeassistant/button/mova_local_{did}_reset_antiscalant/config"}
+            | {f"homeassistant/button/mova_local_{did}_{s}/config" for s in NEW_BUTTONS}
+            | {f"homeassistant/sensor/mova_local_{did}_{s}/config" for s in NEW_SENSORS})
+
+
+ALL_CFG = all_configs()
+PRESSES = (PRESS, *(f"{BASE}/button/{s}/press" for s in NEW_BUTTONS))
 SECRET = "mqtt-pw-placeholder"
 
 
@@ -99,8 +113,8 @@ def test_extras_published_with_the_real_did(tls_files, tmp_path, caplog):
             [conn] = ha.connects
             assert (conn.client_id, conn.username, conn.has_password) == (f"mova_local_{DID}", "ha-user", True)
             assert (conn.will_topic, conn.will_message, conn.will_retain) == (f"{BASE}/availability", b"offline", True)
-            # exactly the two extras entities, nothing else (no self-test or factory-test entity, R12)
-            assert config_topics(ha) == {SENSOR_CFG, BUTTON_CFG}
+            # exactly the extras entities, nothing else (no self-test or factory-test entity, R12)
+            assert config_topics(ha) == ALL_CFG
             sensor, button = json.loads(ha.retained[SENSOR_CFG]), json.loads(ha.retained[BUTTON_CFG])
             assert sensor["unique_id"] == f"mova_local_{DID}_antiscalant"
             assert sensor["state_topic"] == f"{BASE}/sensor/antiscalant/state" and sensor["unit_of_measurement"] == "%"
@@ -110,7 +124,7 @@ def test_extras_published_with_the_real_did(tls_files, tmp_path, caplog):
                 assert cfg["availability_topic"] == f"{BASE}/availability"
                 assert cfg["device"]["identifiers"] == [f"mova_local_{DID}"] and cfg["device"]["model"] == MODEL
             assert all(p.retain for p in ha.pubs)
-            assert [s.topics for s in ha.subs] == [((PRESS, 0),)]
+            assert [s.topics for s in ha.subs] == [tuple((t, 0) for t in PRESSES)]
             assert not any("unknown" in p.topic or b"unknown" in p.payload for p in ha.pubs)
 
             # sensor state from a robot push (31.2)
@@ -120,7 +134,7 @@ def test_extras_published_with_the_real_did(tls_files, tmp_path, caplog):
             # firmware from dev_start lands in the device block
             await c.publish(f"/pair/{DID}/{UID}/{MODEL}/", dumps({"id": 2, "data": {"method": "dev_start", "params": {"ver": "4.3.9_9"}}}))
             await ha.until(lambda: json.loads(ha.retained[SENSOR_CFG])["device"].get("sw_version") == "4.3.9_9")
-            assert config_topics(ha) == {SENSOR_CFG, BUTTON_CFG}
+            assert config_topics(ha) == ALL_CFG
             # robot leaves: availability follows
             c.close()
             await ha.until(lambda: ha.retained.get(f"{BASE}/availability") == b"offline")
@@ -158,7 +172,7 @@ def test_nothing_published_until_the_did_is_known(tls_files, tmp_path):
             robot = await Client.open(bport, f"device_{DID}")  # learned from the CONNECT (R7)
             await robot.subscribe(CTRL, RESULT)
             # positive control: the same check finds the configs once the DID is real
-            await ha.until(lambda: config_topics(ha) == {SENSOR_CFG, BUTTON_CFG})
+            await ha.until(lambda: config_topics(ha) == ALL_CFG)
             assert not any("unknown" in p.topic or b"unknown" in p.payload for p in ha.pubs)
             robot.close()
     run(go())
@@ -166,8 +180,7 @@ def test_nothing_published_until_the_did_is_known(tls_files, tmp_path):
 
 def test_old_did_configs_are_cleared_first(tls_files, tmp_path):
     (tmp_path / "discovery_did").write_text("2000000002")
-    old = {f"homeassistant/sensor/mova_local_2000000002_antiscalant/config",
-           f"homeassistant/button/mova_local_2000000002_reset_antiscalant/config"}
+    old = all_configs("2000000002")
 
     async def go():
         async with ha_ctx(tls_files, tmp_path) as (ha, (app, c, aport, bport)):
@@ -185,7 +198,7 @@ def test_reconnect_publishes_again(tls_files, tmp_path):
             await ha.until(lambda: len(ha.connects) == 1 and SENSOR_CFG in ha.retained)
             ha.drop()
             ha.retained.clear()
-            await ha.until(lambda: len(ha.connects) == 2 and config_topics(ha) == {SENSOR_CFG, BUTTON_CFG})
+            await ha.until(lambda: len(ha.connects) == 2 and config_topics(ha) == ALL_CFG)
             await ha.until(lambda: ha.retained.get(f"{BASE}/availability") == b"online")
     run(go())
 
