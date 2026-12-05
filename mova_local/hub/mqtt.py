@@ -1,0 +1,170 @@
+"""TLS-PSK MQTT broker and responder for the robot's Tencent SDK (VIDEO §5.4).
+
+In-process instead of mosquitto (inferred: PLAN §1 names a mosquitto config; in-process keeps the PSK in memory
+only, per VIDEO §5.4, and the responder needs no loopback listener). Only PSK peers that present identity
+<PK><DN> with the right key complete the handshake. inferred: no fan-out between clients; the broker only
+answers per the responder table, and the robot's SDK is its only client.
+"""
+import asyncio
+import json
+import logging
+import re
+import ssl
+import time
+
+from .. import mqtt_codec as m
+from ..broker import _Session
+
+log = logging.getLogger(__name__)
+
+CONNECT_TIMEOUT = 10.0  # inferred: same as the robot broker
+KEEPALIVE_FACTOR = 1.5  # MQTT 3.1.1 §3.1.2.10
+# inferred: XP2P<base64>%<sdk version> (VIDEO §5.4); it becomes an argument of rt_pull, so it is checked (R5)
+XP2P_INFO = re.compile(r"XP2P[A-Za-z0-9+/=]{1,4000}%[A-Za-z0-9._-]{1,32}")
+METHOD = re.compile(r"[A-Za-z0-9_]{1,64}")  # inferred: method names echoed back in <m>_reply
+MAX_DEPTH = 8  # inferred: how deep a report is searched for the xp2p value
+
+
+def psk_context(identity, key):
+    """TLS 1.2 PSK server context (PSK-AES128-CBC-SHA among the ciphers). Needs Python 3.13+."""
+    if not hasattr(ssl.SSLContext, "set_psk_server_callback"):
+        raise RuntimeError("the hub needs Python 3.13 or newer (TLS-PSK support in the ssl module)")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    ctx.set_ciphers("PSK")
+    ctx.set_psk_server_callback(lambda ident: key if ident == identity else b"")  # empty PSK = refused
+    return ctx
+
+
+def find_xp2p(obj, depth=0):
+    if depth > MAX_DEPTH:
+        return None
+    if isinstance(obj, dict):
+        if "_sys_xp2p_info" in obj:
+            return obj["_sys_xp2p_info"]
+        children = obj.values()
+    elif isinstance(obj, list):
+        children = obj
+    else:
+        return None
+    for child in children:
+        found = find_xp2p(child, depth + 1)
+        if found is not None:
+            return found
+    return None
+
+
+class TxBroker:
+    def __init__(self, pk, dn, clock=time.monotonic, wall=time.time):
+        self.pk, self.dn, self._clock, self._wall = pk, dn, clock, wall
+        # inferred: kept in memory, not in a file: the FLV server runs in the same process, so the atomic
+        # temp-file handoff of VIDEO §5.4 (between separate processes) is not needed
+        self.xp2p_info = None
+        self._at = None
+        self._sessions = set()
+
+    def age(self):
+        """Seconds since the last xp2p report, or None."""
+        return None if self._at is None else self._clock() - self._at
+
+    async def handle(self, reader, writer):
+        s = _Session(reader, writer)
+        self._sessions.add(s)
+        try:
+            await self._serve(s)
+        except (m.ProtocolError, ConnectionError, TimeoutError, ssl.SSLError, OSError) as e:
+            log.info("hub client closed: %s", e or type(e).__name__)
+        finally:
+            self._sessions.discard(s)
+            s.close()
+
+    async def _serve(self, s):
+        buf, timeout = b"", CONNECT_TIMEOUT
+        while True:
+            data = await asyncio.wait_for(s.reader.read(65536), timeout)
+            if not data:
+                return
+            packets, buf = m.parse(buf + data)
+            for pkt in packets:
+                if s.client_id is None:
+                    if not isinstance(pkt, m.Connect):
+                        raise m.ProtocolError("first packet is not CONNECT")
+                    s.client_id = pkt.client_id or "(empty)"  # the PSK handshake already authenticated it
+                    s.writer.write(m.build_connack(0))
+                    timeout = pkt.keepalive * KEEPALIVE_FACTOR or None
+                    log.info("SDK client connected")
+                elif not self._packet(s, pkt):
+                    return
+
+    def _packet(self, s, pkt):
+        w = s.writer
+        if isinstance(pkt, m.Publish):
+            if pkt.qos == 1:
+                w.write(m.build_puback(pkt.packet_id))
+            elif pkt.qos == 2:
+                w.write(m.build_pubrec(pkt.packet_id))
+                if pkt.packet_id in s.qos2_in:
+                    return True
+                s.qos2_in.add(pkt.packet_id)
+            try:
+                self.on_publish(pkt.topic, pkt.payload)
+            except Exception:
+                log.exception("hub responder failed")
+        elif isinstance(pkt, m.Ack):
+            if pkt.kind == m.PUBREL:
+                s.qos2_in.discard(pkt.packet_id)
+                w.write(m.build_pubcomp(pkt.packet_id))
+        elif isinstance(pkt, m.Subscribe):
+            for f, q in pkt.topics:
+                s.subs[f] = q
+            w.write(m.build_suback(pkt.packet_id, [q for _, q in pkt.topics]))
+        elif isinstance(pkt, m.Unsubscribe):
+            for f in pkt.topics:
+                s.subs.pop(f, None)
+            w.write(m.build_unsuback(pkt.packet_id))
+        elif pkt == m.Simple(m.PINGREQ):
+            w.write(m.build_pingresp())
+        elif pkt == m.Simple(m.DISCONNECT):
+            return False
+        else:
+            raise m.ProtocolError("packet type not accepted from a client")
+        return True
+
+    def _send(self, topic, body):
+        payload = json.dumps(body, separators=(",", ":")).encode()
+        for s in list(self._sessions):
+            qos = s.granted(topic)
+            if qos is not None and not s.writer.is_closing():
+                s.publish(topic, payload, qos)
+
+    def on_publish(self, topic, payload):
+        """Capture the xp2p info and answer per the VIDEO §5.4 table. Payloads are data (R5)."""
+        try:
+            msg = json.loads(payload)
+        except (ValueError, UnicodeDecodeError):
+            msg = None
+        info = find_xp2p(msg)
+        if info is not None:
+            if isinstance(info, str) and XP2P_INFO.fullmatch(info):
+                self.xp2p_info, self._at = info, self._clock()  # never logged
+                log.info("xp2p info updated")
+            else:
+                log.warning("ignored a malformed _sys_xp2p_info")
+        pk, dn = self.pk, self.dn
+        if topic == f"$sys/operation/{pk}/{dn}":
+            now = self._wall()
+            ms = int(now * 1000)
+            self._send(f"$sys/operation/result/{pk}/{dn}", {"type": "get", "time": int(now), "ntptime1": ms,
+                                                             "ntptime2": ms})
+            return
+        parts = topic.split("/")
+        if len(parts) != 5 or parts[:2] != ["$thing", "up"] or parts[3:] != [pk, dn] or not parts[2] \
+                or not isinstance(msg, dict):
+            return
+        method = msg.get("method")
+        if not isinstance(method, str) or not METHOD.fullmatch(method):
+            return
+        body = {"method": f"{method}_reply", "clientToken": msg.get("clientToken"), "code": 0, "status": "success"}
+        if method == "get_status":
+            body["data"] = {"reported": {}, "control": {}}
+        self._send(f"$thing/down/{parts[2]}/{pk}/{dn}", body)
