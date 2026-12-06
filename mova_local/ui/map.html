@@ -295,6 +295,14 @@
     <button type="button" id="mf-on">Turn multi-floor on</button>
     <button type="button" id="mf-off">Turn multi-floor off</button>
   </div>
+  <h3>Saved maps</h3>
+  <p class="note">The robot works on one saved map at a time. Select the other one here; a map can only be edited
+    or deleted while it is the selected one.</p>
+  <div class="row">
+    <label for="map-pick">Saved map</label>
+    <select id="map-pick"></select>
+    <button type="button" id="map-select">Select this map</button>
+  </div>
   <p id="x-state" class="warn">Off: turn on the map_destructive option to use these. A backup of the map
     is taken before each one, and a vault archive can be restored.</p>
   <fieldset id="x-panel" disabled>

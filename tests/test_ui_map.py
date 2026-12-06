@@ -203,7 +203,7 @@ def test_page_uses_the_class_r_routes_it_offers(tmp_path):
 
 def test_page_uses_the_phase3_routes(tmp_path):
     used = set(calls())
-    for path in ("thresholds", "curtains", "low_lying", "carpets", "carpets/cleanset", "furniture", "floor_plan/wall", "floor_plan/reset"):
+    for path in ("thresholds", "curtains", "low_lying", "carpets", "carpets/cleanset", "furniture", "floor_plan/wall", "floor_plan/reset", "select"):
         assert ("POST", "/api/mapedit/" + path) in used, path
     assert ("GET", "/api/mapedit/multi_floor") in used
     for path in ("create", "edit", "rename", "pin", "tasks", "delete"):

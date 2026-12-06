@@ -235,6 +235,20 @@ def test_merge_up_to_twenty_rooms(tmp_path):
 
 # ---- multi-floor 6.7 and the mapping precondition ----------------------------------------------------------------
 
+def test_select_sends_sm_for_a_saved_map_only(tmp_path):
+    e = env(tmp_path)
+    saved = [7, 8]  # doc(): the two saved maps
+    status, body, _ = e.post("/api/mapedit/select", {"map_id": saved[-1]})
+    assert status == 200, body
+    (call,) = e.ctx.robot_calls()
+    assert call[0] == "action" and (call[1]["siid"], call[1]["aiid"]) == (6, 2)
+    assert json.loads(call[1]["in"][0]["value"]) == {"sm": {}, "mapid": saved[-1]}
+    assert e.post("/api/mapedit/select", {"map_id": 250})[0] == 404
+    assert e.post("/api/mapedit/select", {"map_id": "7"})[0] == 404
+    assert e.post("/api/mapedit/select", {"map_id": saved[0], "x": 1})[0] == 400
+    assert len(e.ctx.robot_calls()) == 1
+
+
 def test_multi_floor_on_is_a_ticketed_write(tmp_path):
     e = env(tmp_path)
     status, body, _ = e.post("/api/mapedit/x/multi_floor", {"on": True})

@@ -50,6 +50,7 @@ Class R routes (peer class "ha"; POST bodies are JSON objects, unknown keys refu
                                     the app: between the nearest overlapping parallel walls, else stored ± 5000 mm;
                                     100 mm steps. Not while a task is open; hidden rooms refused. The app has no
                                     separate door edit: a door only moves with its wall
+    POST /api/mapedit/select        {"map_id"}: select a saved map (sm), as the app's map list does
     POST /api/mapedit/floor_plan/reset {"map_id"}: every moved wall and door back to its stored coords (the app's
                                     reset button); 409 when nothing is moved
     POST /api/mapedit/router        {"map_id", "x", "y"}           wrp                       [T device.py:6451-6460]
@@ -688,6 +689,7 @@ class MapEdit:
             ("POST", r + "furniture"): (_route(self._furniture), "ha"),
             ("POST", r + "floor_plan/wall"): (_route(self._move_wall), "ha"),
             ("POST", r + "floor_plan/reset"): (_route(self._reset_walls), "ha"),
+            ("POST", r + "select"): (_route(self._select), "ha"),
             ("POST", r + "router"): (_route(self._router), "ha"),
             ("POST", r + "map/rename"): (_route(self._map_rename), "ha"),
             ("POST", r + "map/rotate"): (_route(self._map_rotate), "ha"),
@@ -877,6 +879,18 @@ class MapEdit:
         return await self._tail_edit(ctx, body, tuple(k for k in keys if k in body),
                                      lambda m: set_furniture(m, body.get("add", []), body.get("move", []),
                                                              body.get("remove", []), body.get("read")), "furniture")
+
+    async def _select(self, ctx, body):
+        """Select one of the saved maps: 6/2 {"sm": {}, "mapid"} (PROTOCOL §9), the app's map list with multi-floor
+        on. Live 06/12: the saved list showed the other map selected within seconds. Not while a task is open."""
+        _keys(body, ("map_id",))
+        maps = self._saved()[0]["maps"]
+        _need(type(body["map_id"]) is int and any(m["map_id"] == body["map_id"] for m in maps),
+              "no saved map with this id", 404)
+        _need(not entities.task_open(ctx.cache), "not while a task is open", 409)
+        reply = await ctx.call("action", edit_params({"sm": {}, "mapid": body["map_id"]}))
+        log.info("saved map %d selected", body["map_id"])
+        return {"result": _check(reply)}
 
     async def _reset_walls(self, ctx, body):
         _keys(body, ("map_id",))

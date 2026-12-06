@@ -1477,10 +1477,33 @@ function showMultiFloor() {
     (s.maps === null ? "." : ", " + s.maps + " saved map" + (s.maps === 1 ? "." : "s."));
 }
 
+function showSavedMaps() {
+  const pick = $("map-pick");
+  if (!pick) return;
+  pick.textContent = "";
+  for (const m of (S.map && S.map.maps) || []) {
+    const o = document.createElement("option");
+    o.value = String(m.map_id);
+    o.textContent = m.name + (m.selected ? " (selected)" : "");
+    pick.appendChild(o);
+  }
+}
+
+async function doSelectMap() {
+  if (!$("map-pick").options.length) showSavedMaps();
+  const id = parseInt($("map-pick").value, 10);
+  if (!Number.isInteger(id)) {
+    say("No saved map to select.");
+    return;
+  }
+  await after(await post("api/mapedit/select", {map_id: id}), "Map selected. Reload shows it.");
+}
+
 async function doMultiFloorRead() {
   const res = await get("api/mapedit/multi_floor");
   S.mf = ok(res) && res.data ? res.data : null;
   showMultiFloor();
+  showSavedMaps();
   say(S.mf ? "Multi-floor state read." : "Not read: " + why(res));
 }
 
@@ -1572,7 +1595,7 @@ const CLICKS = {
   "wall-minus": () => doWallStep(-100), "wall-plus": () => doWallStep(100), "wall-send": doSendWall, "wall-reset": doResetWalls,
   "floors-send": doFloorsAll, "sc-reload": doTasksReload, "sc-create": doShortcutCreate, "sc-delete": doShortcutDelete,
   "cruise-reload": doTasksReload, "cruise-create": doCruiseCreate, "cruise-clear": doCruiseClear,
-  "dnd-reload": doTasksReload, "dnd-add": doDndAdd, "mf-read": doMultiFloorRead, "mf-on": doMultiFloorOn,
+  "dnd-reload": doTasksReload, "dnd-add": doDndAdd, "mf-read": doMultiFloorRead, "map-select": doSelectMap, "mf-on": doMultiFloorOn,
   "mf-off": doMultiFloorOff,
   "undo": doUndo, "backup": doBackup, "map-select-btn": doSelectMap, "map-rename-btn": doRenameMap,
   "map-rotate-btn": doRotateMap, "x-merge": doMerge, "x-split": doSplit, "x-delete": doDelete, "x-temp": doTemp,
