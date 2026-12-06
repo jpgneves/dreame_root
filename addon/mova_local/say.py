@@ -356,7 +356,10 @@ class Say:
         self._busy, self._task = True, asyncio.current_task()
         try:
             async with asyncio.timeout(ASSISTANT_TOTAL):
-                return await self._assist(seconds, language, body["stt"], body["agent"], body["tts"], voice)
+                # the speech engine gets a language only when the caller named one: HA then uses the engine's own
+                # (a Piper install with one voice refuses "en"; live 06/12)
+                return await self._assist(seconds, language, body["stt"], body["agent"], body["tts"], voice,
+                                          language if "language" in body else None)
         except Failed as e:
             status, answer = e.args
             return status, ({**answer, "path": e.path[:200]} if e.path else answer), {}  # §2.7 cap
@@ -365,7 +368,7 @@ class Say:
         finally:
             self._busy, self._task = False, None
 
-    async def _assist(self, seconds, language, stt, agent, engine, voice):
+    async def _assist(self, seconds, language, stt, agent, engine, voice, tts_language=None):
         started = time.monotonic()
         token = self._token()
         session = await self._viewer()  # one viewer from listening through speaking (§6.3 step 2)
@@ -390,7 +393,7 @@ class Say:
                 log.info("assistant: heard %d chars, empty reply, %.1f s", len(text), time.monotonic() - started)
                 return 200, {"ok": True, "heard": text, "reply": ""}, {}
             options = {"voice": voice} if voice else None  # inferred: "" means no voice option
-            _, flv = await self._tts(token, engine, reply[:MESSAGE_MAX], language, options)
+            _, flv = await self._tts(token, engine, reply[:MESSAGE_MAX], tts_language, options)
             status, _ = await self._intercom(session, False, ending, lambda: self._post_talk(flv))
             log.info("assistant: heard %d chars, reply %d chars, hub %d, %.1f s", len(text), len(reply), status,
                      time.monotonic() - started)

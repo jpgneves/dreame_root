@@ -1206,3 +1206,21 @@ def test_r17_camera_properties_are_never_written(guard, piid):
                                   {"cm": {}, "mapid": 4294967295}, {"sm": {}, "cm": {}}])
 def test_r13_cm_needs_an_empty_object_and_a_bounded_map_id(guard, body):
     denied(guard, "action", edit(body), INTERNAL, "R13")
+
+
+# R21 album probe: the storage figure and the list request only; no file is ever requested
+
+def test_r21_album_storage_and_list_only(guard):
+    from mova_local import guard as guard_mod
+    for origin in (INTERNAL, DEBUG):
+        assert guard.check("get_file_memory", {}, origin) == {}
+        got = guard.check("get_file_data", {"type": "list"}, origin)
+        assert got == guard_mod.ALBUM_LIST and json.loads(got["fileinfo"]) == {"filename": "", "type": "list"}
+    denied(guard, "get_file_memory", {}, RELAY, "R21")
+    denied(guard, "get_file_memory", {"x": 1}, DEBUG, "R21")
+    denied(guard, "get_file_data", {"type": "list"}, RELAY, "R21")
+    for params in ({"type": "pet"}, {"type": "cruise", "filename": "a"}, {"type": "list", "filename": "x"}, {},
+                   {"fileinfo": '{"filename":"a","type":"pet"}'}, [], "list"):
+        denied(guard, "get_file_data", params, DEBUG, "R21")
+    denied(guard, "delete_file_data", {"fileinfo": "[]"}, INTERNAL, "R1")  # delete stays closed
+    assert guard_mod.TOP_LEVEL == {"get_file_data"}

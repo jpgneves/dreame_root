@@ -294,6 +294,7 @@ class Extras:
         self.map_id = map_id  # the selected map id, or None (module docstring)
         self._lock = asyncio.Lock()  # EXTRAS §3.5 rule 1: one schedule read-backup-write-read at a time
         self._mopping = False  # EXTRAS §4.3 step 1: one mop-again press at a time
+        self.live = lambda: None  # the newest live map frame the robot sent (set by __main__), or None
 
     async def handle(self, name, body):
         """(status, body, headers) for POST /api/extras/<name>. Robot errors propagate to web.robot_error."""
@@ -515,6 +516,9 @@ class Extras:
         except TimeoutError:  # inferred: a docked robot may not answer 6/1 at all (HA-INTEGRATION §5.2)
             result = None
         frame = await self._iframe(result, started)
+        if frame is None:  # a docked robot names an upload it never sends (observed 06/12): the frame it sent last
+            live = self.live()
+            frame = live if getattr(live, "frame_type", None) == ord("I") else None
         if frame is None:
             log.info("mop again: no I-frame in the map reply; nothing sent")
             return

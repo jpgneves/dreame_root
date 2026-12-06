@@ -531,6 +531,7 @@ async def start(cfg, root, host=None):
         if app.dns is not None:
             app.held.add((53, "udp"))
     app.extras = extras.Extras(robot, store, map_id=sel)  # without map_id room schedules answer 409
+    app.extras.live = lambda: getattr(getattr(app, "forward", None), "live", None)  # mop again, robot docked
     app.say = say.Say(camera)
 
     def state():

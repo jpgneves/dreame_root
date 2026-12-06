@@ -40,7 +40,8 @@ RELAY, DEBUG, INTERNAL = "relay", "debug", "internal"
 ORIGINS = {RELAY, DEBUG, INTERNAL}
 
 # PLAN §1: everything off this list is denied, miIO.restore included (R1).
-METHODS = {"get_properties", "set_properties", "action", "wifi.info", "vendor_lic", "miIO.config_tz"}
+METHODS = {"get_properties", "set_properties", "action", "wifi.info", "vendor_lic", "miIO.config_tz",
+           "get_file_memory", "get_file_data"}
 
 # Exact key sets (PROTOCOL §4.3). Any other key, a case variant included, is denied: a firmware
 # parser that matches keys loosely must never see a second spelling.
@@ -99,6 +100,12 @@ FILL_LIGHT_VALUE = re.compile(r"[1-9][0-9]{1,2}")
 SESSION = re.compile(r"[A-Za-z0-9]{1,64}")  # inferred: the camera session is hex; Tasshack adds it to 10001/3
 TEASE, TEASE_PIID, TEASE_SOUNDS = (7, 2), 4, range(684, 689)  # R20: meow, woof, footsteps, purring, tick-tock
 TIME_ZONE = "miIO.config_tz"
+# R21 (album probe, firmware analysis 06/12): the robot's album storage figure, and the album LIST request. The
+# robot reads the list request's fields beside "method", not in "params" (TOP_LEVEL); it answers "ok" and then tries
+# to send the list by HTTPS to a vendor host. No file is ever requested: any type but "list" is denied.
+FILE_MEMORY, FILE_DATA = "get_file_memory", "get_file_data"
+TOP_LEVEL = frozenset({FILE_DATA})  # methods whose checked value is published as top-level fields, with no params
+ALBUM_LIST = {"fileinfo": '{"filename":"","type":"list"}', "updatekey": "probe", "sevice": "file-bridge"}
 IANA = re.compile(r"[A-Z][A-Za-z_+-]{0,30}(/[A-Za-z0-9_+-]{1,30}){0,2}")
 LICENCE_BACKUP_FILE = "secrets/licence_backup.json"  # R4a (b): the robot's original licence object, as read
 
@@ -266,6 +273,13 @@ class Guard:
                          and isinstance(params["tz"], str) and IANA.fullmatch(params["tz"]), "R20",
                          'miIO.config_tz is internal only, exactly {"tz": IANA zone name}')
             return {"tz": params["tz"]}
+        if method == FILE_MEMORY:
+            _deny_unless(origin in (INTERNAL, DEBUG) and params in ({}, []), "R21", "get_file_memory takes no params")
+            return {}
+        if method == FILE_DATA:
+            _deny_unless(origin in (INTERNAL, DEBUG) and params == {"type": "list"}, "R21",
+                         'get_file_data: only {"type": "list"} (the album list); a file is never requested')
+            return dict(ALBUM_LIST)
         if method == "wifi.info":
             _deny_unless(params in ({}, []), "R1", "wifi.info takes no params")
             return {}

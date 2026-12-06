@@ -294,7 +294,8 @@ def test_long_reply_is_cut_for_tts_and_no_voice_option(tls_files, tmp_path, monk
             status, resp, _ = await post(app, body)
             assert status == 200 and resp["reply"] == long
             assert json.loads(sup[1][3])["language"] == "en"  # the default
-            assert json.loads(sup[2][3]) == {"engine_id": "tts.piper", "message": "x" * 1000, "language": "en"}
+            # no language in the body: the speech engine is asked without one and uses its own
+            assert json.loads(sup[2][3]) == {"engine_id": "tts.piper", "message": "x" * 1000}
             assert sup[0][2]["x-speech-content"].endswith("; language=en")
             status, _, _ = await post(app, {**BODY, "voice": ""})
             assert status == 200 and "options" not in json.loads(sup[-2][3])

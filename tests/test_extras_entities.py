@@ -263,6 +263,21 @@ def test_docked_states(state):
     assert not extras.docked({}) and not extras.docked({(2, 1): (state + 100, 0)})
 
 
+def test_mop_again_falls_back_to_the_last_live_frame(tls_files, tmp_path):
+    """A docked robot gives no frame for the map request: the newest live frame the robot sent is used instead."""
+    async def go():
+        async with mop_ctx(tls_files, tmp_path) as (app, c, aport, bport):
+            app.extras.live = lambda: frames.decode(frame(tail()))
+            task = await press(app, c, {"code": 0, "out": []})
+            await expect_clean(c)
+            await task
+            assert last_sent(app) == str(MULTIME)
+            app.extras.live = lambda: None
+            await (await press(app, c, {"code": 0, "out": []}))  # no live frame: nothing sent
+            await c.nothing(0.3)
+    run(go())
+
+
 @pytest.mark.parametrize("map_reply", [
     {"code": 0, "out": []},  # no frame
     {"code": -3, "out": [{"piid": 1, "value": frame(tail())}]},  # robot refused the map request

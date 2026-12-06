@@ -8,7 +8,7 @@ This project is not affiliated with MOVA or Dreame. Use it at your own risk.
 
 ## Status
 
-Version 0.3.4. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
+Version 0.3.6. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
 
 Checked on the real robot through the add-on's own entities (versions 0.1.9 and 0.2.0), with its internet access blocked:
 
@@ -25,9 +25,9 @@ Checked on the real robot through the add-on's own entities (versions 0.1.9 and 
 - Real-time video plays through the built-in hub.
 - The setup page checks the certificate, ports, DNS names, the MQTT broker, the robot and real-time video. All 19 checks pass on this install.
 
-Checked with version 0.1 through the Tasshack integration, and not run again since: mop wash pause and resume, mop drying start and stop, obstacle photos (uploaded once, later views from the add-on's copy), near-live camera clips (H.264, 864x480, 15 fps), voice packs from `/share`, and text spoken through the robot's speaker with a push-to-talk assistant (these two used a separate hub add-on).
+Checked with version 0.1 through the Tasshack integration, and not run again since: obstacle photos (uploaded once, later views from the add-on's copy).
 
-Tested on the real robot with versions 0.3.0 to 0.3.4 (06/12/2026). Every map edit ran on the saved map with a backup taken first, and was undone or restored afterwards:
+Tested on the real robot with versions 0.3.0 to 0.3.6 (06/12/2026). Every map edit ran on the saved map with a backup taken first, and was undone or restored afterwards:
 
 - Map edits: no-go zones, thresholds, impassable thresholds and ramps, curtains, low-lying areas, carpets (add), furniture (add, move, remove), room type and floor material. Each one was read back from the map the robot uploaded, then undone.
 - Walls: one wall moved by 10 cm, read back from the robot's map in both rooms that share it, then undone. A wall with a door on it was moved too: the door moved with it, and undo put both back. The reset button put a moved wall back.
@@ -41,16 +41,20 @@ Tested on the real robot with versions 0.3.0 to 0.3.4 (06/12/2026). Every map ed
 - Camera PIN removal and a first PIN set, behind `camera_pin_remove`, run once: the PIN state read, the removal (the robot answered "ok" and then reported no PIN), arming the button reset, three taps on the robot's Dock button (the robot's reset state went from 2 to 1), the first PIN set and its check, and disarming. Real-time video stayed without a picture until the add-on was restarted, then worked.
 - Carpet removal by id, the voice assistant language (changed and changed back), and "skip current area" during a room clean (the robot went back to the dock).
 - Carpet settings on an added carpet (set and read back from the robot), a carpet mask (stored in the robot's saved map, then cleared), and find pet started from the dock (the robot went searching and came back when stopped).
+- A CleanGenius schedule (created disabled, read back from the robot, deleted), mop drying start and stop, and mop wash start, pause and resume from the dock.
+- Near-live camera clips (one 8.9 s segment: H.264, 864x480, 15 fps), a voice pack install from `/share` (English, then French again), and text spoken through the robot's speaker.
+- The push-to-talk assistant: the recording, speech-to-text and the agent answered in one run, and a later run after a fix answered correctly on a silent room. A spoken reply at the end of one run was not heard.
+- The add-on's own DNS server (option `dns`): it answered a required name with the Home Assistant address and refused another name.
+- The "clean and map" mode with multi-floor on: it started and ran for 20 minutes (13 m²), then was stopped. The robot kept the partial map as its working map; selecting the saved map again saved the partial one as a second map, which was then deleted. The first map and its room settings were identical afterwards. A completed run was not done.
 - The five pet sounds: the robot answered each one with code 0.
 - Video fill light: automatic off, a manual level, automatic on again, each read back from the robot.
 
 Not tested live:
 
 - Mapping again with multi-floor off, which replaces the saved map. The add-on refuses it while a saved map exists.
-- Saving or discarding a temporary map.
-- Mop again: nothing is sent while the robot is docked. The button needs the dirty areas of a mopping run, and a docked robot does not answer the map request it relies on.
+- Saving or discarding a temporary map. The robot never reported one, not even after a stopped mapping run, and the add-on refuses the action without it.
+- Mop again: after a full sweep-and-mop run of one room the robot reported no dirty areas, so there was nothing to send. The button reads the map the robot sent last, because a docked robot does not answer a map request.
 - Finding the Mosquitto broker add-on by itself. The test install uses its own broker, set in `mqtt_host`.
-- The add-on's own DNS server (option `dns`). The test install uses its own DNS server.
 
 Known limits:
 
@@ -60,7 +64,7 @@ Known limits:
 - Per-room settings and the cleaning order disappeared once during these tests. Merge, split, restore and a stopped mapping run all happened in that window, and which one cleared them is not known. Write them down before any `map_destructive` edit and set them again afterwards. A completed mapping run with multi-floor on, and a map delete, did not clear them.
 - Removing the camera PIN stops real-time video and the robot deletes its pictures. Setting a PIN again needs someone at the robot (on the test robot: three taps on its Dock button after arming), and an add-on restart afterwards before video works. If setting a PIN fails, the way back is the vendor app through the cloud.
 - Changing a room's type clears that room's floor material on the robot. Set the floor again afterwards.
-- A room type that was set and undone on a room without a type came back once, hours later. Check the room names after undoing a type change.
+- Undoing a room type on a room that had none does not last: the saved map shows the room without a type, but the robot brings the type back after the next completed clean. The way back is restoring a map backup taken before the change.
 - About two minutes after each add-on restart the robot drops its connection for about a minute, then comes back by itself. Commands sent in that minute time out.
 - The robot keeps tassels off carpets, sets the room of new furniture itself and snaps furniture to its grid.
 - After an add-on restart, merge, split, delete and restore answer "temporary map state unknown" until the robot sends a map. A small edit (add a no-go zone and undo it) or the start of a clean makes it send one.
@@ -79,7 +83,11 @@ Added in 0.3.3: the wall editor's reset (every moved wall back where the robot d
 
 Added in 0.3.4: a control on the map page to select one of the saved maps. A map can only be edited or deleted while it is the selected one.
 
-Not built: the device album (photos the robot takes on cruises and of pets). The vendor app gets the file list from the vendor cloud, and no call that asks the robot for it is known. The automation page is not built either: the vendor app opens it only from a debug page, or for accounts on a vendor list, so it is not a feature of this robot. The vendor app's pet monitoring cruise is the cruise schedule feature above; the robot has no separate setting for it.
+Added in 0.3.5: mop again falls back to the map the robot sent last.
+
+Added in 0.3.6: the assistant asks the speech engine for a language only when the request names one, and two read-only album calls on the debug route (the storage figure and the list request).
+
+Not built: the device album (photos the robot takes on cruises and of pets). It cannot work locally on stock firmware: the robot sends the file list and each file by HTTPS to a vendor hostname and checks that server's certificate against the public certificate authorities (read in the firmware). On the test robot the storage figure read 0 bytes used, and the robot accepted the list request; nothing can be received locally. Only the storage figure and a delete by name go over the local connection. The automation page is not built either: the vendor app opens it only from a debug page, or for accounts on a vendor list, so it is not a feature of this robot. The vendor app's pet monitoring cruise is the cruise schedule feature above; the robot has no separate setting for it.
 
 ## What you need
 

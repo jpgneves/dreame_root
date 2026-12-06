@@ -12,7 +12,7 @@ import time
 
 from . import entities, queries
 from .broker import RobotOffline
-from .guard import INTERNAL, Denied
+from .guard import INTERNAL, TOP_LEVEL, Denied
 from .tables import PROPERTIES
 
 log = logging.getLogger(__name__)
@@ -187,8 +187,8 @@ class Robot:
             raise RobotOffline("robot not connected or not subscribed to /ctrl/")
         safe = self.guard.check(method, _with_did(params, did), origin)
         rid = next(self._ids)
-        envelope = {"mid": next(self._mids), "did": did, "id": rid, "method": method, "from": "userIot",
-                    "params": safe}
+        envelope = {"mid": next(self._mids), "did": did, "id": rid, "method": method, "from": "userIot"}
+        envelope.update(safe if method in TOP_LEVEL else {"params": safe})  # R21: fields beside "method"
         self.broker.send_to_robot(topic, json.dumps(envelope, separators=(",", ":")).encode())
         return rid
 
