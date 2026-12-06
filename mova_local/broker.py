@@ -18,6 +18,8 @@ log = logging.getLogger(__name__)
 ROBOT_PREFIX = "device_"
 KEEPALIVE_FACTOR = 1.5  # MQTT 3.1.1 §3.1.2.10
 CONNECT_TIMEOUT = 10.0  # inferred: seconds a fresh socket may take to send CONNECT
+HANDSHAKE_TIMEOUT = 10.0  # inferred: seconds for the TLS handshake after the TCP accept
+MAX_PEERS = 64  # per-peer counters kept; later peers are added up under "other" (a LAN scan cannot grow it)
 _DID = re.compile(r"[0-9]{1,20}")
 # CONNACK return codes
 _BAD_PROTOCOL, _BAD_ID, _NOT_AUTHORISED = 1, 2, 5
@@ -83,10 +85,15 @@ class _Session:
 
 
 class Broker:
-    def __init__(self, did=None, device_ip="", learn_did=None, keepalive_factor=KEEPALIVE_FACTOR):
+    def __init__(self, did=None, device_ip="", learn_did=None, keepalive_factor=KEEPALIVE_FACTOR, integration_api=True):
+        """integration_api False refuses every client id but the robot's (PHASE2 C3). The default keeps 0.1.9
+        behaviour for callers that do not pass it; __main__ passes the option."""
         self.did = did or None
         self.device_ip = device_ip
+        self.integration_api = integration_api
         self._learn_did = learn_did
+        self._counters = {}  # peer IP -> {"tcp_accepted": n, "tls_failed": n} (PHASE2 D2 step 3)
+        self._peer_cbs, self._peer_reported = [], False
         self._keepalive_factor = keepalive_factor
         self.robot = None  # the current device_<DID> session
         self.sessions = {}  # client id -> current session
@@ -103,6 +110,20 @@ class Broker:
     def on_robot_state(self, cb):
         """cb(online: bool) on robot connect (takeover included) and on the current session's disconnect."""
         self._state_cbs.append(cb)
+
+    def on_robot_peer(self, cb):
+        """cb(peer IP) once, at the first accepted robot CONNECT of this broker (PHASE2 D1: offer to pin device_ip)."""
+        self._peer_cbs.append(cb)
+
+    def peer_counters(self):
+        """{peer IP: {"tcp_accepted": n, "tls_failed": n}}: no connection, TLS refused, or connected (D2 step 3)."""
+        return {k: dict(v) for k, v in self._counters.items()}
+
+    def _count(self, peer, key):
+        if peer not in self._counters and len(self._counters) >= MAX_PEERS:
+            peer = "other"
+        counts = self._counters.setdefault(peer, {"tcp_accepted": 0, "tls_failed": 0})
+        counts[key] += 1
 
     @property
     def robot_online(self):
@@ -137,10 +158,12 @@ class Broker:
                 for s in self.sessions.values()]
 
     async def start(self, host, port, ssl_context):
-        """Listen with TLS only; there is no plaintext mode (PLAN §4: user-supplied chain)."""
+        """Listen with TLS only; there is no plaintext mode (PLAN §4: user-supplied chain). TCP is accepted first and
+        upgraded at once, so a failed handshake can be counted per peer."""
         if not isinstance(ssl_context, ssl.SSLContext):
             raise ValueError("the broker needs a TLS context")
-        self._server = await asyncio.start_server(self._handle, host, port, ssl=ssl_context)
+        self._ssl = ssl_context
+        self._server = await asyncio.start_server(self._handle, host, port)
         return self._server
 
     async def stop(self):
@@ -169,6 +192,16 @@ class Broker:
     async def _handle(self, reader, writer):
         s = _Session(reader, writer)
         self._open.add(s)
+        peer = _peer_ip((writer.get_extra_info("peername") or ("",))[0]) or "?"
+        self._count(peer, "tcp_accepted")
+        try:
+            # first await of the connection: the ClientHello must reach the TLS layer, not the plain reader
+            await writer.start_tls(self._ssl, ssl_handshake_timeout=HANDSHAKE_TIMEOUT)
+        except (ssl.SSLError, ConnectionError, TimeoutError, OSError) as e:
+            self._count(peer, "tls_failed")
+            log.info("TLS handshake failed: %s", type(e).__name__)  # R6: no peer address in the log
+            self._drop(s)
+            return
         try:
             await self._serve(s)
         except (m.ProtocolError, ConnectionError, TimeoutError, ssl.SSLError, OSError) as e:
@@ -215,6 +248,8 @@ class Broker:
         if not cid:
             return self._refuse(s, _BAD_ID, "empty client id")  # inferred: no server-assigned ids
         robot = cid.startswith(ROBOT_PREFIX)
+        if not robot and not self.integration_api:
+            return self._refuse(s, _NOT_AUTHORISED, "integration_api is off: robot clients only")
         if robot:
             did = cid[len(ROBOT_PREFIX):]
             peer = _peer_ip((s.writer.get_extra_info("peername") or ("",))[0])
@@ -241,6 +276,13 @@ class Broker:
             self.robot = s
             log.info("robot online")
             self._notify(True)
+            if not self._peer_reported:
+                self._peer_reported = True
+                for cb in self._peer_cbs:
+                    try:
+                        cb(peer)
+                    except Exception:
+                        log.exception("robot peer callback failed")
         return True
 
     def _packet(self, s, pkt):

@@ -1,20 +1,62 @@
 # MOVA Local (Home Assistant add-on)
 
-MOVA Local stands in for the MOVA cloud on your own network. It runs the MQTT broker your robot connects to, the HTTPS API the Home Assistant integration logs in to, and the plain HTTP server that takes the robot's map and photo uploads.
+MOVA Local stands in for the MOVA cloud on your own network. It runs the MQTT broker your robot connects to, the plain HTTP server that takes the robot's map and photo uploads, and (optional) the hub for real-time video. Home Assistant entities come over MQTT discovery. The HTTPS API for the Tasshack integration is off unless you turn `integration_api` on.
 
-## Before you install
+## Install
 
-1. Copy the `mova_local/` folder from the repository root into this `addon/` folder, next to the Dockerfile. Home Assistant builds the add-on from this folder only, and cannot see files outside it.
-2. Copy the `addon/` folder to your Home Assistant `/addons` share, then install it from the local add-ons section.
+1. In Home Assistant, open Settings > Add-ons > Add-on store.
+2. Open the menu (three dots), choose Repositories, and add `https://github.com/JustAnotherPU/mova-local`.
+3. Find MOVA Local in the store and install it. Home Assistant builds it on your machine, which takes a few minutes.
 
-## TLS certificate and key
+## What you must bring
 
-The robot only accepts a certificate chain that leads to the vendor's root, so a certificate authority of your own will not work. This add-on does not include a chain or a key. You have to supply a chain and key your robot accepts.
+A TLS certificate chain and private key that your robot accepts. The robot only trusts a chain that leads to the vendor's root, so a certificate authority of your own will not work. This project does not include a chain or a key and cannot supply one. Without one the add-on cannot work.
 
 1. Put the PEM chain and the private key under `/ssl/mova_local/` (for example `/ssl/mova_local/chain.pem` and `/ssl/mova_local/key.pem`).
-2. Set `tls_cert_file` and `tls_key_file` to those paths.
+2. Set `tls_cert_file` and `tls_key_file` to those paths, or give the two files on the add-on's setup page.
 
-The add-on mounts `/ssl` read-only.
+The add-on mounts `/ssl` read-only. Without the two files it starts in setup mode: only its page, the checks and (if on) the built-in DNS run, and nothing the robot talks to listens.
+
+## DNS
+
+Point these names at your Home Assistant host's IP address (`<HA_IP>`) in your local DNS, exact names only:
+
+- `<SHARD>.mt.<REGION>.iot.mova-tech.com` (robot MQTT, port 19974)
+- `<REGION>.iot.mova-tech.com` (integration API, port 13267; only with `integration_api` on)
+- for real-time video: the names in VIDEO.md §5.3 (the SDK's MQTT name holds your `tx_product_key` in lower case, three STUN names, one gateway name)
+
+Then make the robot use that DNS server (a router or DHCP setting). With `dns: on` the add-on answers these names itself on `<HA_IP>` port 53 (UDP) and refuses every other name; send only the robot, or only these names, to it. It is not a resolver for the house.
+
+Do not rewrite `*.dreame.tech`. Other Dreame devices in the house may still need the real Dreame cloud. To go back to the vendor cloud (firmware update, re-pairing), turn the overrides off and power-cycle the robot.
+
+## Block the robot's internet access
+
+Block the robot from the internet in your router. Real-time video needs this: when DNS fails, the robot falls back to built-in addresses on the internet. The block also keeps the robot away from the vendor cloud.
+
+## Options
+
+- `advertise_host`: the IP address of your Home Assistant host (`<HA_IP>`), as the robot sees it. Empty = the host's primary address, shown on the setup page.
+- `tls_cert_file`, `tls_key_file`: see above.
+- `device_id`: the robot's DID. If you leave it empty, the add-on learns it the first time the robot connects and keeps it.
+
+- `mqtt_host`, `mqtt_port`, `mqtt_username`, `mqtt_password`: Home Assistant's MQTT broker, where the entities are published. Leave `mqtt_host` empty to use the Mosquitto broker add-on: the add-on asks the Supervisor for it at start. With no broker the add-on publishes no entities.
+- `hub`: run the real-time video hub inside the add-on (needs `tx_product_key`, `tx_device_name`, `tx_device_secret` and `camera_pin`). `rt_url` can then stay empty. The robot sends no real-time video while Do Not Disturb is on, and after a restart of this add-on video comes back in two to six minutes.
+- `map_destructive`: off by default. It turns on map merge, split, delete, restore and remapping on the map page. Each one takes a backup of the map first. Restore, merge and split were tested on a real robot; delete and remapping were not. Write down the per-room settings and the cleaning order first: they were cleared once during these tests and had to be set again.
+- `camera_pin_change`: off by default. It turns on the camera PIN change on the setup page. Leave `camera_pin` empty and save the current PIN on the setup page first: the change is refused while `camera_pin` is set. Store the new PIN in your password manager before you change it. Tested on a real robot (a change and the change back), with real-time video working after each.
+
+Leave the port options at their defaults.
+
+## The add-on's pages
+
+Open Web UI on the add-on shows the setup page. It checks the certificate, ports, DNS names, the MQTT broker, the robot and real-time video, and says what to fix. From there, the map page shows the live map and the saved maps, and handles room names, no-go zones, cleaning order, undo, map backups and (with `map_destructive` on) the edits that replace a map. With `camera_pin_change` on, the setup page also changes the camera PIN.
+
+Version 0.3.0 adds HTTP routes for the other map edits (thresholds, curtains, low-lying areas, carpets, furniture, the multi-floor setting), shortcuts, cruise schedules and extra Do Not Disturb periods; see `docs/EXTRAS.md` and `docs/PHASE2.md` §A. None of the 0.3.0 features has been tested on a real robot yet.
+
+## Stopped by default
+
+The add-on does not start on boot. Once it runs, the robot talks to it instead of the vendor cloud, so start it yourself when you are ready.
+
+The add-on uses the host's network. These ports must be free on the host: 19974 and 19980 (TCP), 8099 (TCP, the page, loopback and the Supervisor network only), 13267 (TCP) with `integration_api` on, 8883 (TCP), 20002 (UDP) and 18080 (TCP, loopback) with `hub` on, and 53 (UDP) with `dns` on. If another add-on uses 8883, move its host port and set `hub_passthrough` to `host:port` so its clients still reach it.
 
 ## Voice packs (optional)
 
@@ -22,37 +64,10 @@ Put the pack files (`<ID>.pack`) and the vendor's sound-package list as `catalog
 
 ## Speaking through the robot (optional)
 
-`POST /api/say` with `{"message": "..."}` (optional `engine`, a `tts.*` entity, default `tts.piper`, and `language`) has Home Assistant speak the text through the robot's speaker. The add-on gets the audio from Home Assistant through its API access. Playing it needs real-time video (`rt_url`, `camera_pin`) and a hub that serves `POST /talk` next to `/live.flv`. The hub in this repository does not serve `/talk` yet. A say is refused while a live viewer or the near-live clips are running.
+`POST /api/say` with `{"message": "..."}` (optional `engine`, a `tts.*` entity, default `tts.piper`, and `language`) has Home Assistant speak the text through the robot's speaker. The add-on gets the audio from Home Assistant through its API access. Playing it needs real-time video (`hub` on, or `rt_url` to an external hub that serves `POST /talk` next to `/live.flv`) and `camera_pin`. A say is refused while a live viewer or the near-live clips are running.
 
 `POST /api/assistant` with `{"stt": "stt.x", "agent": "conversation.x", "tts": "tts.x"}` (optional `seconds`, `language` and `voice`) records a few seconds from the robot's microphone, sends them to the speech-to-text engine and the conversation agent, and speaks the reply the same way. It needs the same hub.
 
-## Required options
+## For maintainers
 
-- `advertise_host`: the IP address of your Home Assistant host (`<HA_IP>`), as the robot sees it.
-- `tls_cert_file`, `tls_key_file`: see above.
-- `device_id`: the robot's DID. If you leave it empty, the add-on learns it the first time the robot connects and keeps it.
-
-Leave the port options at their defaults. The port map and the ingress port are fixed in the add-on, so a changed port option will not be reachable.
-
-## DNS overrides
-
-Point these two names at `<HA_IP>` in your local DNS, exact names only:
-
-- `<SHARD>.mt.<REGION>.iot.mova-tech.com` (robot MQTT, port 19974)
-- `<REGION>.iot.mova-tech.com` (integration API, port 13267)
-
-Do not rewrite `*.dreame.tech`. Other Dreame devices in the house may still need the real Dreame cloud. To go back to the vendor cloud (firmware update, re-pairing), turn the overrides off and power-cycle the robot.
-
-## Stopped by default
-
-The add-on does not start on boot. Once it runs, the robot talks to it instead of the vendor cloud, so start it yourself when you are ready. Never run it next to another add-on that uses the same ports.
-
-## Ports
-
-| Port | Use |
-|---|---|
-| 19974/tcp | robot MQTT (TLS); keep it on 19974, the robot dials this port |
-| 13267/tcp | integration API (HTTPS) |
-| 19980/tcp | robot uploads (plain HTTP) |
-
-Port 8099 (web UI, camera streams, diagnostics) is reachable through Home Assistant ingress only. It is deliberately not published on the host: its debug endpoint has no authentication and must stay off the LAN.
+Home Assistant builds the add-on from the `addon/` folder only, so `addon/mova_local/` is a committed copy of `mova_local/`. After changing the code, run `tools/release.sh` from the repository root and commit the copy with the change. `tests/test_addon_packaging.py` fails while the two differ.

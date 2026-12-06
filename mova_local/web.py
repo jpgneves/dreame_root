@@ -1,15 +1,21 @@
 """Web port (RULES §4): read-only GET /api/state, the guarded debug command POST /api/command, the
 camera endpoints under /api/live/ (VIDEO §4.3), the extras endpoints under /api/extras/ (EXTRAS §3) and
-/api/say and /api/assistant (EXTRAS §6.4, §6.5).
+/api/say and /api/assistant (EXTRAS §6.4, §6.5), and the read-only GET /debug/mapprobe (ENTITIES §11 slice 7).
 
 The debug endpoint is handed one command(method, params) callable built on robot.call with the DEBUG
 origin, so every call passes the one guard (R1-R4, R12). This module has no way to publish by itself.
+
+PHASE2 C3: default deny. Every route has one peer class (`ha`, `ingress` or `robot`, see peer_allowed); a peer in
+no class gets 403 on every path, and a peer outside a route's class gets 403 before its body is read. Provider
+routes (provider.py) are served with the opaque ctx they were registered with.
 """
+import asyncio
 import json
 import re
 
-from . import httpd
-from .broker import RobotOffline
+from . import httpd, mapprobe
+from .broker import RobotOffline, _peer_ip
+from .commands import RateLimited
 from .guard import Denied
 from .robot import RobotError
 
@@ -59,15 +65,30 @@ def failed(result):
     return any(isinstance(i, dict) and "code" in i and i["code"] != 0 for i in items)
 
 
-# The ingress proxy and loopback only: the endpoint has no auth, other add-ons and LAN hosts must not reach it.
-COMMAND_PEERS = {"127.0.0.1", "::1", "172.30.32.2"}  # inferred: 172.30.32.2 = Supervisor ingress gateway
-# EXTRAS §2.1: plus HA core, where rest_command calls come from (accepted risk: host-network add-ons share it)
-EXTRAS_PEERS = COMMAND_PEERS | {"172.30.32.1"}
+# Class `ingress`: the Supervisor's ingress proxy only. [inferred: the usual Supervisor ingress address; PHASE2 Q6
+# checks it live on the host network.] Loopback is never in it: on the host network HA core and every other
+# host-network add-on arrive as loopback.
+INGRESS_PEERS = {"172.30.32.2"}
+SUPERVISOR_GATEWAY = "172.30.32.1"  # HA core on the Supervisor network, where rest_command calls come from
+# Class `ha` (EXTRAS §2.1): loopback, HA core and the ingress proxy (accepted risk: host-network add-ons share them)
+EXTRAS_PEERS = {"127.0.0.1", "::1", SUPERVISOR_GATEWAY} | INGRESS_PEERS
+PEER_CLASSES = ("ingress", "ha", "robot")
 ROBOT_ERRORS = (Denied, RobotOffline, TimeoutError, RobotError)
 
 
 def _peer(req):
     return req.peer[7:] if (req.peer or "").startswith("::ffff:") else req.peer
+
+
+def peer_allowed(peer, cls, device_ip=""):
+    """True when peer belongs to cls: "ingress" (INGRESS_PEERS), "ha" (EXTRAS_PEERS), "robot" (device_ip; nobody
+    while it is empty). The sets are read on every call, so a live check can change them."""
+    plain = _peer_ip(peer) if peer else None
+    if cls == "ingress":
+        return plain in INGRESS_PEERS
+    if cls == "ha":
+        return plain in EXTRAS_PEERS
+    return cls == "robot" and bool(device_ip) and plain is not None and plain == _peer_ip(device_ip)
 
 
 def _json_type(req):
@@ -86,8 +107,8 @@ def robot_error(e):
 
 
 async def run_command(req, command):
-    if _peer(req) not in COMMAND_PEERS:
-        return 403, {"ok": False, "error": "debug endpoint: ingress or loopback only"}, {}
+    if not peer_allowed(req.peer, "ingress"):
+        return 403, {"ok": False, "error": "debug endpoint: ingress only"}, {}
     if not _json_type(req):
         return 415, {"ok": False, "error": "Content-Type must be application/json"}, {}  # blocks no-preflight CSRF posts
     parsed = parse_command(await req.json())
@@ -109,6 +130,10 @@ async def json_object(req, peers):
         return None, (405, {"ok": False, "error": "method not allowed"}, {"Allow": "POST"})
     if _peer(req) not in peers:
         return None, (403, {"ok": False, "error": "ingress, loopback or Home Assistant only"}, {})
+    return await _json_body(req)
+
+
+async def _json_body(req):
     if not _json_type(req):
         return None, (415, {"ok": False, "error": "Content-Type must be application/json"}, {})
     try:
@@ -124,6 +149,46 @@ LIVE = "/api/live/"
 EXTRAS = "/api/extras/"
 SAY = "/api/say"
 ASSISTANT = "/api/assistant"
+INGRESS_PREFIX = "/api/hassio_ingress/"
+# peer class of every built-in route. /debug/mapprobe is `ha` here and narrows itself to loopback and ingress
+# (its 0.1.9 peers); ingress-only would refuse the loopback test of tests/test_discovery_map.py
+BUILT_IN = {"/api/state": "ha", "/api/command": "ingress", SAY: "ha", ASSISTANT: "ha", "/debug/mapprobe": "ha"}
+BUILT_IN_PREFIXES = {LIVE: "ha", EXTRAS: "ha"}
+
+
+def _built_in_class(path):
+    return BUILT_IN.get(path) or next((c for p, c in BUILT_IN_PREFIXES.items() if path.startswith(p)), None)
+
+
+def _provider_routes(ctx):
+    """{path: {method: (handler, class)}} from ctx.providers; a bad or clashing route raises ValueError at start."""
+    out = {}
+    for p in getattr(ctx, "providers", ()):
+        for (method, path), (handler, cls) in getattr(p, "routes", {}).items():
+            if method not in ("GET", "POST") or cls not in PEER_CLASSES or not isinstance(path, str) \
+                    or not path.startswith("/") or "?" in path or path.startswith(INGRESS_PREFIX) \
+                    or _built_in_class(path) or method in out.get(path, {}):
+                raise ValueError(f"provider route {method} {path!r} ({cls}) is malformed or already taken")
+            out.setdefault(path, {})[method] = (handler, cls)
+    return out
+
+
+async def _run_route(req, ctx, handler):
+    body = None
+    if req.method == "POST":
+        body, error = await _json_body(req)
+        if error:
+            return error
+    try:
+        return await handler(ctx, req, body)
+    except RateLimited:
+        return 429, {"ok": False, "error": "rate limit: try again later"}, {}
+    except ROBOT_ERRORS as e:
+        return robot_error(e)
+
+
+def _refused(cls):
+    return 403, {"ok": False, "error": f"{cls} peers only"}, {}
 
 
 async def _gated(req, handle):
@@ -137,12 +202,42 @@ async def _gated(req, handle):
         return robot_error(e)
 
 
-async def serve(host, port, state, command=None, camera=None, extras=None, say=None):
+async def run_mapprobe(req, saved_map_file):
+    """GET /debug/mapprobe (ENTITIES §11 slice 7): the read-only probe on the stored upload /9. No robot call."""
+    if req.method != "GET":
+        return 405, {"error": "method not allowed"}, {"Allow": "GET"}
+    if _peer(req) not in {"127.0.0.1", "::1"} and not peer_allowed(req.peer, "ingress"):  # 0.1.9 peers, not HA core
+        return 403, {"ok": False, "error": "debug endpoint: ingress or loopback only"}, {}
+    file = saved_map_file()
+    if file is None or not file.is_file():
+        return 404, {"ok": False, "error": "no saved map (upload /9) stored yet"}, {}
+    return 200, await asyncio.to_thread(mapprobe.probe, file), {}
+
+
+async def serve(host, port, state, command=None, camera=None, extras=None, say=None, saved_map_file=None, ctx=None,
+                device_ip=""):
     """Start the web listener. state() returns the snapshot; command(method, params) is the guarded robot call;
     camera answers /api/live/<name>; extras answers /api/extras/<name>, and say /api/say and /api/assistant, with the
-    gated JSON object."""
+    gated JSON object; saved_map_file returns the stored upload /9 for /debug/mapprobe. ctx: the provider Context,
+    whose providers' routes are served (provider.py); device_ip: the peer of class `robot`."""
+    routes = _provider_routes(ctx)
+
     async def handler(req):
         path = _path(req.target)
+        if not any(peer_allowed(req.peer, c, device_ip) for c in PEER_CLASSES):
+            return 403, {"ok": False, "error": "not allowed from this address"}, {}  # default deny
+        if path in routes:
+            methods = routes[path]
+            if req.method not in methods:
+                allowed = any(peer_allowed(req.peer, c, device_ip) for _, c in methods.values())
+                return (405, {"error": "method not allowed"}, {"Allow": ", ".join(methods)}) if allowed \
+                    else _refused("/".join(sorted({c for _, c in methods.values()})))
+            route_handler, cls = methods[req.method]
+            return await _run_route(req, ctx, route_handler) if peer_allowed(req.peer, cls, device_ip) \
+                else _refused(cls)
+        cls = _built_in_class(path)
+        if cls is not None and not peer_allowed(req.peer, cls, device_ip):
+            return _refused(cls)
         if camera is not None and path.startswith(LIVE):
             return await camera.handle(req.method, path[len(LIVE):])
         if extras is not None and path.startswith(EXTRAS):
@@ -155,5 +250,7 @@ async def serve(host, port, state, command=None, camera=None, extras=None, say=N
             if req.method != "POST":
                 return 405, {"error": "method not allowed"}, {"Allow": "POST"}
             return await run_command(req, command)
+        if saved_map_file is not None and path == "/debug/mapprobe":
+            return await run_mapprobe(req, saved_map_file)
         return route(req.method, req.target, state)
     return await httpd.serve(host, port, handler)

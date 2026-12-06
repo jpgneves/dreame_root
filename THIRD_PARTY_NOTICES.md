@@ -9,6 +9,17 @@ The following files are derived from `custom_components/dreame_vacuum/dreame/typ
 - `docs/TABLES.md`
 - `mova_local/tables.py`
 
+The name tables at the end of `mova_local/tables.py` (value to key, warning codes, vacuum states) are also
+derived from `custom_components/dreame_vacuum/dreame/const.py`, `custom_components/dreame_vacuum/dreame/types.py`
+and `custom_components/dreame_vacuum/vacuum.py` of the same project (docs/ENTITIES.md E4).
+
+`mova_local/guard.py` takes protocol facts only, no code, from `custom_components/dreame_vacuum/dreame/device.py`
+of the same project: the top-level keys of a map edit (rule R13) and the shape of the map-restore value (R15).
+
+`mova_local/mapimg.py` takes its room type names from
+`custom_components/dreame_vacuum/dreame/types.py`, and its pixel layouts, room boxes and room
+names from `custom_components/dreame_vacuum/dreame/map.py` of the same project.
+
 Licence text (verbatim):
 
 ```

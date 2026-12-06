@@ -1,0 +1,44 @@
+:root {
+  color-scheme: light dark;
+  --fg: #1c1c1c; --bg: #fafafa; --muted: #5c5c5c; --line: #d4d4d4; --card: #ffffff;
+  --pass: #1d6b34; --fail: #a3201b; --warn-bg: #fff4d6; --focus: #1a5fb4;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --fg: #e8e8e8; --bg: #161616; --muted: #a8a8a8; --line: #3a3a3a; --card: #202020;
+          --pass: #6fd08c; --fail: #ff8a80; --warn-bg: #3a3014; --focus: #8ab4f8; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+       font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 52rem; margin: 0 auto; padding: 1rem 1.25rem 3rem; }
+h1 { font-size: 1.6rem; margin: .5rem 0; }
+h2 { font-size: 1.25rem; margin: 0 0 .5rem; }
+h3 { font-size: 1rem; margin: 1.25rem 0 .25rem; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.25rem;
+          margin: 1rem 0; }
+.lead, .hint { color: var(--muted); }
+.hint { display: block; font-size: .875rem; }
+.msg:empty { display: none; }
+.msg { font-weight: 500; }
+.banner { background: var(--warn-bg); }
+.field { display: flex; flex-direction: column; gap: .25rem; margin: .75rem 0; max-width: 32rem; }
+.field.check { flex-direction: row; align-items: center; gap: .5rem; }
+input[type="text"], input[type="password"], select { font: inherit; padding: .4rem .5rem; color: inherit;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 4px; }
+input:disabled, select:disabled { opacity: .6; }
+button { font: inherit; padding: .45rem .9rem; border-radius: 4px; border: 1px solid var(--line);
+         background: var(--bg); color: inherit; cursor: pointer; margin: .25rem .5rem .25rem 0; }
+button:disabled { cursor: not-allowed; opacity: .5; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.row { display: flex; flex-wrap: wrap; }
+.checks { list-style: none; padding: 0; margin: .5rem 0; }
+.checks li { display: grid; grid-template-columns: 4.5rem 1fr; gap: .5rem; padding: .35rem 0;
+             border-top: 1px solid var(--line); }
+.badge { font-weight: 700; font-size: .8rem; letter-spacing: .04em; }
+.pass { color: var(--pass); }
+.fail { color: var(--fail); }
+.check-id { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .85rem; color: var(--muted); }
+pre { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: .6rem .75rem;
+      overflow-x: auto; font: .85rem/1.4 ui-monospace, Menlo, Consolas, monospace; user-select: all; }
+details { margin: .5rem 0; }
+summary { cursor: pointer; font-weight: 600; }

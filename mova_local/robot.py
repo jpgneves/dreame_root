@@ -10,7 +10,7 @@ import json
 import logging
 import time
 
-from . import queries
+from . import entities, queries
 from .broker import RobotOffline
 from .guard import INTERNAL, Denied
 from .tables import PROPERTIES
@@ -42,6 +42,13 @@ EXTRA = tuple(PROPERTIES[n] for n in (
     "schedule", "second_cleaning_status", "add_cleaning_area_status", "add_cleaning_area_result",
     "voice_packet_id", "voice_change_status",
 ))
+# ENTITIES §4.1: every property the `all` entities read that CORE and EXTRA do not. "9.1 to 16.2" is read as the
+# consumables only (all in CORE already); 28.47 (full-battery level) is added because §5.2 uses it.
+ENTITY = ((4, 1), (4, 6), (4, 17), (4, 18), (4, 26), (4, 40), (4, 41), (4, 45), (4, 50), (4, 52), (4, 53), (4, 58),
+          (4, 64), (15, 3), (15, 5), (27, 1), (27, 2), (27, 3), (27, 4), (27, 5), (27, 15), (28, 1), (28, 46),
+          (28, 47), (30, 1), (30, 2))
+SAFETY_BUSY = 60.0  # ENTITIES §4.1 [inferred]: seconds between safety polls while a task is open or off the dock
+SAFETY_IDLE = 300.0  # docked, no task
 
 
 
@@ -83,8 +90,10 @@ def _with_did(params, did):
 
 
 class Robot:
-    def __init__(self, broker, guard, cfg, clock=time.time, poll_delay=POLL_DELAY):
+    def __init__(self, broker, guard, cfg, clock=time.time, poll_delay=POLL_DELAY, providers=()):
         self.broker, self.guard, self.cfg, self._clock, self._poll_delay = broker, guard, cfg, clock, poll_delay
+        self.providers = tuple(providers)  # their `poll` pairs are read with ENTITY (provider.py)
+        self.polled = False  # True once a full read (CORE, EXTRA and, for `all`, ENTITY) has succeeded
         self.firmware = None
         self.otc = {}  # last _otc.info params from the robot (HA-INTEGRATION §3.4)
         self.last_seen = None
@@ -96,9 +105,19 @@ class Robot:
         self._ids = itertools.count(1001)  # PROTOCOL §4.3: the reference starts ids at 1001
         self._mids = itertools.count(int(clock()))  # a separate increasing integer, time-derived
         self._props_cbs = []
+        self._wake = None  # set to ask the poll loop for a full read (dev_start)
         self._event_cbs = []
         broker.on_robot_publish(self._on_publish)
         broker.on_robot_state(self._on_state)
+
+    def entity_pairs(self):
+        """ENTITY plus every provider poll pair not read already, in order."""
+        known = set(CORE) | set(EXTRA) | set(ENTITY)
+        pairs = [pair for p in self.providers for pair in getattr(p, "poll", ())]
+        good = [pair for pair in pairs if isinstance(pair, tuple) and len(pair) == 2 and all(type(i) is int for i in pair)]
+        if len(good) != len(pairs):
+            log.warning("provider poll pairs that are not (siid, piid) skipped")
+        return ENTITY + tuple(dict.fromkeys(pair for pair in good if pair not in known))
 
     def on_properties(self, cb):
         """cb(items) with the raw items of every get_properties reply, after the cache update."""
@@ -191,22 +210,37 @@ class Robot:
                 fut.set_exception(RobotOffline("robot connection changed"))  # fail at once, no timeout wait
         for task in list(self._tasks):
             task.cancel()
+        self._wake = None
         if online:
-            self._spawn(self._poll(self._poll_delay))
+            self._wake = asyncio.Event()
+            self._spawn(self._poll(self._poll_delay, self._wake))
 
     def _spawn(self, coro):
         task = asyncio.get_running_loop().create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _poll(self, delay):
-        await asyncio.sleep(delay)
-        try:
-            items = await self.get_properties(CORE)
-            log.info("core properties read: %d values", len(items))
-            await self.get_properties(EXTRA)
-        except (RobotOffline, RobotError, TimeoutError, Denied) as e:
-            log.warning("core or extras property read failed: %s", type(e).__name__)
+    async def _poll(self, delay, wake):
+        """The one poll loop (ENTITIES §4.1): a full read after connect and after each dev_start, else the safety
+        poll (CORE + ENTITY). One read in flight at a time; a failed read is logged and waits for the next tick."""
+        await _woken(wake, delay)
+        full = True
+        entity = getattr(self.cfg, "discovery_set", None) == "all"  # the ENTITY block and timed polls serve `all` only
+        while True:
+            wake.clear()
+            try:
+                items = await self.get_properties(CORE)
+                if full:
+                    log.info("core properties read: %d values", len(items))
+                    await self.get_properties(EXTRA)
+                if entity:
+                    await self.get_properties(self.entity_pairs())
+                self.polled = self.polled or full
+                full = False
+            except (RobotOffline, RobotError, TimeoutError, Denied) as e:
+                log.warning("property poll failed: %s", type(e).__name__)  # a failed full read stays full
+            busy = entities.task_open(self.cache) or not entities.on_dock(self.cache)
+            full = await _woken(wake, (SAFETY_BUSY if busy else SAFETY_IDLE) if entity else None) or full
 
     def _on_publish(self, topic, payload):
         parts = topic.split("/")
@@ -251,7 +285,8 @@ class Robot:
             log.warning("dev_start without an id; no reply possible")
         else:
             self._reply(rid, {})
-        self._spawn(self._poll(0))  # PROTOCOL §4.4 step 5: read again after dev_start
+        if self._wake is not None:  # PROTOCOL §4.4 step 5: read again after dev_start, after any read in flight
+            self._wake.set()
 
     def _query(self, rid, method, params):
         body = queries.reply_for(method, params, self.cfg, self.broker.did, self._clock())
@@ -312,3 +347,12 @@ class Robot:
             fut.set_exception(RobotError(str(data["error"])[:200]))
         else:
             fut.set_result(data.get("result"))  # inferred: neither result nor error resolves to None
+
+
+async def _woken(event, timeout):
+    """True when event is set within timeout, False when the time runs out."""
+    try:
+        await asyncio.wait_for(event.wait(), timeout)
+        return True
+    except TimeoutError:
+        return False

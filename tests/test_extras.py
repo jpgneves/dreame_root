@@ -238,7 +238,8 @@ BAD = {
                  {**HOUSE, "enabled": "true"}, {**HOUSE, "kind": "rooms"}, {**HOUSE, "suction": 4},
                  {**HOUSE, "suction": -1}, {**HOUSE, "suction": True}, {**HOUSE, "route": 0}, {**HOUSE, "route": 5},
                  {**HOUSE, "water": 0}, {**HOUSE, "water": 33}, {**HOUSE, "water": 20.0}, {**HOUSE, "clean_type": 0},
-                 {**HOUSE, "clean_type": 5}, {**HOUSE, "times": 0}, {**HOUSE, "times": 4}, {**HOUSE, "times": True}],
+                 {**HOUSE, "clean_type": 5}, {**HOUSE, "times": 0}, {**HOUSE, "times": 4}, {**HOUSE, "times": True},
+                 {**HOUSE, "kind": []}, {**HOUSE, "kind": {}}],
     "schedule_enable": [{}, {"id": 1}, {"enabled": True}, {"id": 1, "enabled": 1}, {"id": True, "enabled": True},
                         {"id": 0, "enabled": True}, {"id": 10000, "enabled": True}, {"id": 1, "enabled": True, "x": 1}],
     "schedule_delete": [{}, {"id": "1"}, {"id": True}, {"id": 0}, {"id": 10000}, {"id": 1.0}, {"id": 1, "x": 1}],
@@ -277,6 +278,19 @@ def test_add_zone_only_while_cleaning(tls_files, tmp_path):
                     {"piid": 4, "value": '{"addclean":[[-500,100,200,900],[0,0,1,1]]}'}]}}
             status, resp, _ = await exchange(app, c, "add_zone", body, {"code": -1})
             assert status == 502 and resp == {"ok": False, "error": "robot returned a non-zero code", "result": {"code": -1}}
+    run(go())
+
+
+def test_refused_map_edit_is_502(tls_files, tmp_path):
+    """PLAN3 B2: code 0 with out piid 6 > 0 is a refusal."""
+    async def go():
+        async with app_ctx(tls_files, tmp_path) as (app, c, aport, _):
+            refused = {"code": 0, "out": [{"piid": 6, "value": 1}]}
+            status, resp, _ = await exchange(app, c, "obstacle_ignore", OBST, refused)
+            assert status == 502 and resp == {"ok": False, "error": "the robot refused the edit (value 1)",
+                                              "result": refused}
+            ok = {"code": 0, "out": [{"piid": 6, "value": 0}]}
+            assert (await exchange(app, c, "obstacle_ignore", OBST, ok))[:2] == (200, {"ok": True, "result": ok})
     run(go())
 
 
@@ -560,3 +574,284 @@ def test_schedule_backups_are_timestamped_and_only_the_newest_five_kept(tls_file
     assert [f.read_text() for f in kept] == ["old 4", "old 5", "old 6", S0, S0]
     assert int(extras.BACKUP.fullmatch(kept[-1].name)[1]) > int(extras.BACKUP.fullmatch(kept[-2].name)[1]) > 6
     assert all((tmp_path / name).read_text() == "keep" for name in others)
+
+
+# room and zone schedules (PHASE2 §A9, slice F9)
+
+ROOM_ITEM = {"room": 5, "times": 1, "route": 1, "suction": 1, "clean_type": 2, "water": 20}  # = ROOM_CODE
+ROOMS = {"time": "09:15", "days": [5], "enabled": True, "kind": "rooms",
+         "rooms": [ROOM_ITEM, {**ROOM_ITEM, "room": 6, "clean_type": 0}]}
+MAP = 7  # the selected map id the room tests use (placeholder)
+ROOMS_ENTRY = f"11-1-09:15-0000010-1-{MAP}-0-0-{ROOM_CODE},{pack({**ROOM_FIELDS, 'room': 6, 'clean_type': 0}, ROOM)}"
+ZONE_BODY = {"time": "07:00", "days": list(range(7)), "enabled": True, "kind": "zones", "zones": [[-100, 200, 300, 400]]}
+ZONES_ENTRY = "11-1-07:00-1111111-1-0-0-0-D:[[-100,200,300,400]]"  # ZONES as id 11
+NAMES = {"suction": extras.SUCTION, "route": extras.ROUTE, "clean_type": extras.ROOM_TYPE}
+
+
+def reencode(d):
+    """A decoded rooms or zones entry back to its string. Holds only for entries written as this add-on writes them:
+    mode and mop 0, enable 0 or 1 (decode drops mode and mop, and keeps only `enabled`)."""
+    common = dict(id=d["id"], time=d["time"], days=d["days"], enabled=d["enabled"])
+    if d["type"] == "zones":
+        return extras.encode_zones(**common, zones=d["settings"]["zones"])
+    back = {k: {name: n for n, name in table.items()} for k, table in NAMES.items()}
+    return extras.encode_rooms(**common, rooms=[
+        {k: back[k].get(v, v) if k in back else v for k, v in r.items() if k not in ("mop_effect", "mop_temp")}
+        for r in d["settings"]["rooms"]], map_id=d["map_id"])
+
+
+def test_room_and_zone_encoders_match_the_decoder():
+    entry = extras.encode_rooms(id=2, time="09:15", days=[5], enabled=True, rooms=[ROOM_ITEM])
+    assert entry == f"2-1-09:15-0000010-1-0-0-0-{ROOM_CODE}"  # the §3.4 room-code vector
+    assert extras.encode_zones(id=4, time="07:00", days=list(range(7)), enabled=True,
+                               zones=[[-100, 200, 300, 400]]) == ZONES  # the §3.4 zones vector
+    built = [
+        entry, ROOMS_ENTRY, ZONES, ZONES_ENTRY,
+        extras.encode_rooms(id=9999, time="23:59", days=[], enabled=False, rooms=[
+            {"room": 255, "times": 3, "route": 4, "suction": 3, "clean_type": 3, "water": 32},
+            {"room": 1, "times": 1, "route": 2, "suction": 0, "clean_type": 1, "water": 1}]),
+        extras.encode_zones(id=1, time="00:00", days=[0, 6], enabled=False,
+                            zones=[[-99999, -99999, 99999, 99999], [0, 0, 1, 1]]),
+    ]
+    for e in built:
+        d = decode(e)
+        assert d["type"] in ("rooms", "zones") and d["map_id"] == (MAP if e == ROOMS_ENTRY else 0), e
+        assert reencode(d) == e
+    d = decode(built[4])
+    assert d["once"] is True and d["enabled"] is False and d["settings"]["rooms"][0] == {
+        "room": 255, "times": 3, "route": "Quick", "suction": "Max", "clean_type": "mop_after_vacuum",
+        "mop_effect": 3, "water": 32, "mop_temp": 0}
+    assert extras.encode_zones(id=1, time="00:00", days=[], enabled=True, zones=[[1, 2, 3, 4]]).endswith(
+        "-D:[[1,2,3,4]]")  # compact JSON: no space can reach the robot
+
+
+def test_room_schedule_create_backs_up_writes_and_reads_back(tls_files, tmp_path):
+    async def go():
+        async with app_ctx(tls_files, tmp_path) as (app, c, aport, _):
+            app.extras.rooms = lambda: {5, 6, 7}
+            app.extras.map_id = lambda: MAP
+            status, resp, cmds = await exchange(app, c, "schedule", ROOMS, props(S0), SET_OK,
+                                                props(f"{S0};{ROOMS_ENTRY}"))
+            assert [sent(x) for x in cmds] == [READ, write(ROOMS_ENTRY), READ]
+            assert (status, resp) == (200, {"ok": True, "result": SET_OK, "entry": ROOMS_ENTRY, "ids": [3, 10, 11]})
+            assert backups(tmp_path)[-1].read_text() == S0
+            # zones need no map
+            app.extras.rooms = lambda: None
+            status, resp, cmds = await exchange(app, c, "schedule", ZONE_BODY, props(S0), SET_OK,
+                                                props(f"{S0};{ZONES_ENTRY}"))
+            assert sent(cmds[1]) == write(ZONES_ENTRY) and (status, resp["ids"]) == (200, [3, 10, 11])
+            assert len(backups(tmp_path)) == 2
+    run(go())
+
+
+def test_room_schedule_needs_rooms_on_the_map(tls_files, tmp_path):
+    async def go():
+        async with app_ctx(tls_files, tmp_path) as (app, c, aport, _):
+            status, resp, _ = await post(app, "schedule", ROOMS)  # default: no map known
+            assert status == 409 and "map" in resp["error"]
+            app.extras.rooms = lambda: {5}
+            app.extras.map_id = lambda: MAP
+            status, resp, _ = await post(app, "schedule", ROOMS)  # room 6 is not on the map
+            assert status == 400 and "6" in resp["error"]
+            await c.nothing()  # nothing read, nothing written
+            assert backups(tmp_path) == []
+            app.extras.rooms = lambda: {"5", "6"}  # str ids, as mapimg keys them: positive control
+            app.extras.map_id = lambda: MAP
+            status, resp, _ = await exchange(app, c, "schedule", ROOMS, props(S0), SET_OK, props(f"{S0};{ROOMS_ENTRY}"))
+            assert status == 200
+    run(go())
+
+
+ROOMS_BAD = [
+    {k: v for k, v in ROOMS.items() if k != "rooms"}, {**ROOMS, "rooms": []}, {**ROOMS, "rooms": ROOM_ITEM},
+    {**ROOMS, "rooms": [{**ROOM_ITEM, "room": r} for r in range(1, 34)]}, {**ROOMS, "rooms": [ROOM_ITEM, ROOM_ITEM]},
+    {**ROOMS, "suction": 1}, {**ROOMS, "zones": [ZONE]}, {**ROOMS, "kind": "house"}, {**ROOMS, "kind": "room"},
+    {**ROOMS, "time": "24:00"}, {**ROOMS, "days": [7]}, {**ROOMS, "enabled": 1}, {**ROOMS, "id": True},
+    {**ROOMS, "rooms": [5]}, {**ROOMS, "rooms": [{**ROOM_ITEM, "x": 1}]},
+    {**ROOMS, "rooms": [{k: v for k, v in ROOM_ITEM.items() if k != "water"}]},
+    {**ROOMS, "rooms": [{**ROOM_ITEM, "mop_effect": 3}]},
+] + [{**ROOMS, "rooms": [{**ROOM_ITEM, k: v}]} for k, v in (
+    ("room", 0), ("room", 256), ("room", True), ("room", "5"), ("times", 0), ("times", 4), ("route", 0),
+    ("route", 5), ("suction", -1), ("suction", 4), ("clean_type", -1), ("clean_type", 4), ("clean_type", True),
+    ("water", 0), ("water", 33), ("water", 20.0))]
+ZONES_BAD = [{k: v for k, v in ZONE_BODY.items() if k != "zones"}, {**ZONE_BODY, "rooms": [ROOM_ITEM]},
+             {**ZONE_BODY, "suction": 1}, {**ZONE_BODY, "kind": "zone"}] + [
+    {**ZONE_BODY, "zones": b["zones"]} for b in BAD["add_zone"] if set(b) == {"zones"}]
+
+
+def test_room_and_zone_validation_is_400(tls_files, tmp_path):
+    async def go():
+        async with app_ctx(tls_files, tmp_path) as (app, c, aport, _):
+            app.extras.rooms = lambda: set(range(1, 256))  # the map cannot hide a missing 400
+            app.extras.map_id = lambda: MAP
+            for body in ROOMS_BAD + ZONES_BAD:
+                status, resp, _ = await post(app, "schedule", body)
+                assert (status, resp["ok"]) == (400, False), body
+            await c.nothing()
+            assert backups(tmp_path) == []
+    run(go())
+
+
+def test_replace_keeps_the_kind(tls_files, tmp_path):
+    room4 = f"4-0-07:00-1111111-1-0-0-0-{ROOM_CODE}"
+    zone4 = "4-0-07:00-1111111-1-0-0-0-D:[[0,0,1,1]]"
+
+    async def go():
+        async with app_ctx(tls_files, tmp_path) as (app, c, aport, _):
+            app.extras.rooms = lambda: {5, 6}
+            app.extras.map_id = lambda: MAP
+            for existing, body, entry in ((room4, ROOMS, ROOMS_ENTRY.replace("11-", "4-", 1)),
+                                          (zone4, ZONE_BODY, ZONES_ENTRY.replace("11-", "4-", 1))):
+                fresh = f"{V2[0]};{existing}"
+                status, resp, cmds = await exchange(app, c, "schedule", {**body, "id": 4}, props(fresh), SET_OK,
+                                                    props(f"{V2[0]};{entry}"))
+                assert sent(cmds[1]) == write(entry) and (status, resp["ids"]) == (200, [3, 4])
+            refused = ((V1[0].replace("1-", "4-", 1), ROOMS), (room4, ZONE_BODY), (zone4, ROOMS),
+                       (room4.replace("4-0-", "4-3-", 1), ROOMS), (zone4.replace("4-0-", "4-3-", 1), ZONE_BODY),
+                       (f"4-1-07:00-1111111-1-0-0-{pack({'custom': 9}, extras.MOP)}-261", ROOMS),
+                       (f"4-1-07:00-1111111-1-0-0-{pack({'quick': 2}, extras.MOP)}-{ROOM_CODE}", ROOMS))
+            for existing, body in refused:
+                status, resp, cmds = await exchange(app, c, "schedule", {**body, "id": 4},
+                                                    props(f"{V2[0]};{existing}"))
+                assert status == 409 and len(cmds) == 1, existing  # read only, nothing written
+    run(go())
+
+
+def test_room_and_zone_entries_toggle_byte_for_byte(tls_files, tmp_path):
+    async def go():
+        async with app_ctx(tls_files, tmp_path) as (app, c, aport, _):
+            fresh = f"{S0};{ROOMS_ENTRY};{ZONES_ENTRY.replace('11-', '12-', 1)}"
+            for target, entry in ((11, ROOMS_ENTRY), (12, ZONES_ENTRY.replace("11-", "12-", 1))):
+                off = entry.replace(f"{target}-1-", f"{target}-0-", 1)
+                status, resp, cmds = await exchange(app, c, "schedule_enable", {"id": target, "enabled": False},
+                                                    props(fresh), SET_OK, props(fresh.replace(entry, off)))
+                assert sent(cmds[1]) == write(off) and (status, resp["entry"]) == (200, off)
+                status, resp, cmds = await exchange(app, c, "schedule_delete", {"id": target}, props(fresh),
+                                                    {"code": 0}, props(fresh.replace(f";{entry}", "")))
+                assert status == 200 and target not in resp["ids"] and len(resp["ids"]) == 3
+    run(go())
+
+
+def test_largest_room_and_zone_entries_reach_the_robot(tls_files, tmp_path):
+    rooms = [{"room": r, "times": 3, "route": 4, "suction": 3, "clean_type": 3, "water": 32} for r in range(224, 256)]
+    zones = [[-99999, -99999, 99999, 99999]] * 5
+
+    async def go():
+        async with app_ctx(tls_files, tmp_path) as (app, c, aport, _):
+            app.extras.rooms = lambda: set(range(1, 256))
+            app.extras.map_id = lambda: MAP
+            for body, entry in (({**ROOMS, "rooms": rooms}, extras.encode_rooms(11, "09:15", [5], True, rooms, MAP)),
+                                ({**ZONE_BODY, "zones": zones}, extras.encode_zones(11, "07:00", list(range(7)), True,
+                                                                                    zones))):
+                status, resp, cmds = await exchange(app, c, "schedule", body, props(S0), SET_OK, props(f"{S0};{entry}"))
+                assert sent(cmds[1]) == write(entry) and status == 200
+                assert decode(entry)["type"] == body["kind"] and reencode(decode(entry)) == entry
+    run(go())
+
+
+def test_room_schedule_needs_the_selected_map_id(tls_files, tmp_path):
+    async def go():
+        async with app_ctx(tls_files, tmp_path) as (app, c, aport, _):
+            app.extras.rooms = lambda: {5, 6}  # map_id stays the default: no selected map known
+            for body in (ROOMS, SHORTCUT, GENIUS):
+                status, resp, _ = await post(app, "schedule", body)
+                assert status == 409 and "map" in resp["error"], body
+            await c.nothing()
+            assert backups(tmp_path) == []
+    run(go())
+
+
+# shortcut and CleanGenius schedules (PLAN3 §1 "Schedules 8.2", tasks.md @41450700, @41447614)
+
+SHORTCUT = {"time": "06:45", "days": [0, 6], "enabled": False, "kind": "shortcut", "shortcut": 33}
+SHORTCUT_ENTRY = f"11-0-06:45-1000001-1-{MAP}-0-{33 << 8}-0"
+GENIUS = {"time": "10:00", "days": [], "enabled": True, "kind": "cleangenius", "smart_clean_mode": 2, "turbidity": 1,
+          "room_ids": []}
+GENIUS_ENTRY = f"11-1-10:00-0000000-0-{MAP}-0-{2 | 9 << 4}-0"
+SHORTCUT_LIST = json.dumps([{"id": 33, "name": "eg==", "state": "-1", "property": ""}])
+
+
+def test_shortcut_and_cleangenius_entries_decode_as_their_kind():
+    d = decode(SHORTCUT_ENTRY)
+    assert (d["type"], d["settings"], d["map_id"], d["enabled"]) == ("quick", {"command_id": 33}, MAP, False)
+    d = decode(GENIUS_ENTRY)
+    assert (d["type"], d["settings"], d["once"]) == (
+        "cleangenius", {"turbidity": 1, "smart_clean_mode": 2, "rooms": []}, True)
+    d = decode(extras.encode_cleangenius(4, "10:00", [1], True, 3, 2, [5, 6], MAP))
+    assert d["settings"] == {"turbidity": 2, "smart_clean_mode": 3, "rooms": [5, 6]} and d["map_id"] == MAP
+
+
+def list48(value=SHORTCUT_LIST, code=0):
+    return [{"did": DID, "siid": 4, "piid": 48, "code": code, **({"value": value} if value is not None else {})}]
+
+
+READ48 = {"method": "get_properties", "params": [{"did": DID, "siid": 4, "piid": 48}]}
+
+
+def test_shortcut_schedule_create(tls_files, tmp_path):
+    async def go():
+        async with app_ctx(tls_files, tmp_path) as (app, c, aport, _):
+            app.extras.map_id = lambda: MAP
+            app.robot.cache[(4, 48)] = (SHORTCUT_LIST, 0)  # stale cache: the fresh read decides
+            status, resp, cmds = await exchange(app, c, "schedule", SHORTCUT, list48(code=-1))
+            assert status == 409 and "shortcut" in resp["error"] and [sent(x) for x in cmds] == [READ48]
+            status, resp, cmds = await exchange(app, c, "schedule", SHORTCUT, list48("[]"))
+            assert status == 400 and "33" in resp["error"]  # not in the robot's list now
+            status, resp, cmds = await exchange(app, c, "schedule", SHORTCUT, list48(), props(S0), SET_OK,
+                                                props(f"{S0};{SHORTCUT_ENTRY}"))
+            assert [sent(x) for x in cmds] == [READ48, READ, write(SHORTCUT_ENTRY), READ]
+            assert (status, resp["ids"]) == (200, [3, 10, 11])
+            # replacing it keeps the kind; a whole-house body cannot overwrite it
+            fresh = f"{S0};{SHORTCUT_ENTRY}"
+            on = SHORTCUT_ENTRY.replace("11-0-", "11-1-", 1)
+            status, resp, cmds = await exchange(app, c, "schedule", {**SHORTCUT, "id": 11, "enabled": True},
+                                                list48(), props(fresh), SET_OK, props(f"{S0};{on}"))
+            assert sent(cmds[2]) == write(on) and status == 200
+            status, resp, cmds = await exchange(app, c, "schedule", {**HOUSE, "id": 11}, props(fresh))
+            assert status == 409 and len(cmds) == 1
+    run(go())
+
+
+def test_cleangenius_schedule_create(tls_files, tmp_path):
+    async def go():
+        async with app_ctx(tls_files, tmp_path) as (app, c, aport, _):
+            app.extras.map_id = lambda: MAP
+            status, resp, cmds = await exchange(app, c, "schedule", GENIUS, props(S0), SET_OK,
+                                                props(f"{S0};{GENIUS_ENTRY}"))
+            assert sent(cmds[1]) == write(GENIUS_ENTRY) and status == 200
+            body = {**GENIUS, "turbidity": 2, "smart_clean_mode": 3, "room_ids": [5, 6]}
+            status, resp, _ = await post(app, "schedule", body)
+            assert status == 409 and "map" in resp["error"]  # rooms need the map's room ids
+            app.extras.rooms = lambda: {5}
+            status, resp, _ = await post(app, "schedule", body)
+            assert status == 400 and "6" in resp["error"]
+            await c.nothing()
+            app.extras.rooms = lambda: {5, 6}
+            entry = f"11-1-10:00-0000000-0-{MAP}-0-{3 | 10 << 4}-5,6"
+            status, resp, cmds = await exchange(app, c, "schedule", body, props(S0), SET_OK, props(f"{S0};{entry}"))
+            assert sent(cmds[1]) == write(entry) and status == 200
+    run(go())
+
+
+NEW_KIND_BAD = [
+    {**SHORTCUT, "shortcut": 0}, {**SHORTCUT, "shortcut": 10000}, {**SHORTCUT, "shortcut": True},
+    {**SHORTCUT, "shortcut": "33"}, {k: v for k, v in SHORTCUT.items() if k != "shortcut"}, {**SHORTCUT, "rooms": []},
+    {**GENIUS, "smart_clean_mode": 1}, {**GENIUS, "smart_clean_mode": 4}, {**GENIUS, "turbidity": 0},
+    {**GENIUS, "turbidity": 3}, {**GENIUS, "turbidity": True}, {**GENIUS, "room_ids": [0]},
+    {**GENIUS, "room_ids": [256]}, {**GENIUS, "room_ids": [5, 5]}, {**GENIUS, "room_ids": "5"},
+    {**GENIUS, "room_ids": list(range(1, 34))}, {k: v for k, v in GENIUS.items() if k != "room_ids"},
+    {**GENIUS, "kind": "genius"},
+]
+
+
+def test_shortcut_and_cleangenius_validation_is_400(tls_files, tmp_path):
+    async def go():
+        async with app_ctx(tls_files, tmp_path) as (app, c, aport, _):
+            app.extras.rooms = lambda: set(range(1, 256))
+            app.extras.map_id = lambda: MAP
+            app.robot.cache[(4, 48)] = (SHORTCUT_LIST, 0)
+            for body in NEW_KIND_BAD:
+                status, resp, _ = await post(app, "schedule", body)
+                assert (status, resp["ok"]) == (400, False), body
+            await c.nothing()
+    run(go())

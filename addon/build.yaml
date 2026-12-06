@@ -1,4 +1,5 @@
-# assumption: the Home Assistant base image names; not checked against the registry (no network when written)
+# The one place the base image is named. Tag checked on ghcr.io 2026-12-05: the Home Assistant base-python image with Python 3.13 on Alpine 3.23,
+# Fallback if no such tag exists: the official python:3.13-alpine image (then the Dockerfile CMD loses with-contenv, see C2).
 build_from:
-  aarch64: "ghcr.io/home-assistant/aarch64-base:latest"
-  amd64: "ghcr.io/home-assistant/amd64-base:latest"
+  aarch64: "ghcr.io/home-assistant/aarch64-base-python:3.13-alpine3.23"
+  amd64: "ghcr.io/home-assistant/amd64-base-python:3.13-alpine3.23"

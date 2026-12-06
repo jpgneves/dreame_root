@@ -76,12 +76,23 @@ class Forward:
                 it["value"], changed = new, True
         return json.dumps(msg, separators=(",", ":")).encode() if changed else payload
 
+    def saved_map_file(self):
+        """Path of the stored upload /9, or None while the DID is unknown."""
+        if self.broker.did is None:
+            return None
+        try:
+            return self.store.resolve_upload(f"ali_dreame/{self.uid}/{self.broker.did}/9")
+        except ValueError:
+            return None
+
     def saved_map(self):
         """The first decodable mapstr[].map of upload /9 as a Frame, or None (PROTOCOL §4.5 step 3)."""
+        file = self.saved_map_file()
         try:
-            file = self.store.resolve_upload(f"ali_dreame/{self.uid}/{self.broker.did}/9")
-            st = file.stat()
-        except (ValueError, OSError):
+            st = file.stat() if file else None
+        except OSError:
+            st = None
+        if st is None:
             return None
         # inferred: re-read when /9 changes (a new or edited map), not only until first found
         key = (st.st_mtime_ns, st.st_size)

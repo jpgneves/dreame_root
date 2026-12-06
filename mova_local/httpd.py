@@ -97,6 +97,8 @@ class Request:
                 size = int(line.split(b";", 1)[0].strip(), 16)
             except ValueError:
                 raise BadRequest("bad chunk size") from None
+            if size < 0:
+                raise BadRequest("bad chunk size")
             if size == 0:
                 while (await asyncio.wait_for(self._reader.readuntil(b"\r\n"), BODY_TIMEOUT)) != b"\r\n":
                     pass  # trailers ignored
@@ -115,7 +117,7 @@ class Request:
         """Body as a JSON object; anything else reads as {} (the integration's input is data, R5)."""
         try:
             obj = json.loads(await self.body())
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             return {}
         return obj if isinstance(obj, dict) else {}
 

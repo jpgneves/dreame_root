@@ -1,8 +1,24 @@
-"""Extras endpoints (EXTRAS §3): extra zone, obstacle ignore, and whole-house schedules in property 8.2.
+"""Extras endpoints (EXTRAS §3): extra zone, obstacle ignore, and schedules in property 8.2 (whole-house, rooms,
+zones, shortcut and CleanGenius; PHASE2 §A9, PLAN3 §1). Cruise schedules (8.5) live in cruise.py.
+
+Room, shortcut and CleanGenius entries carry the selected map id as the app writes them (tasks.md @41450225,
+@41450700, @41447614); without a known selected map they answer 409. Whole-house and zone entries keep map id 0, as
+before (PLAN3 skips the app's zone format). Shortcut entry: mop = shortcut id << 8, area 0. CleanGenius entry:
+mop = smart clean mode | (8 + turbidity) << 4 (turbidity 1 -> 9, 2 -> 10), area 0 or the room ids.
 
 web.py gates each request (EXTRAS §2.1) and maps robot errors; this module gets the endpoint name and a JSON
 object. Every robot command goes through robot.call, so the guard sees it. Schedule strings are robot data:
 they are never logged (EXTRAS §2.5).
+
+Room schedules check their room ids against the current map through `Extras.rooms`, a callable that returns the
+room ids (int or str) or None while no map is known. Wiring (slice W, __main__.py, after Discovery is built):
+    app.extras.rooms = app.discovery._room_ids
+Without it (or without discovery) room schedules answer 409 "no map yet"; zones and whole-house need no map.
+`Extras.map_id` returns the selected map id or None. Wiring (slice W, any time after Extras is built):
+    app.extras.map_id = functools.partial(rooms.selected_map_id, forward.saved_map_file)
+A shortcut schedule's id must be in the robot's 4.48 list (one fresh read, tasks.shortcuts).
+CleanGenius smart_clean_mode 2 or 3 [inferred: Tasshack types.py:807-812 CleanGeniusMode; no schedule observed].
+A CleanGenius entry with area 0 also carries the selected map id [inferred: tasks.md ties it to the room form].
 """
 import asyncio
 import json
@@ -10,7 +26,7 @@ import logging
 import re
 import time
 
-from . import frames
+from . import frames, replies, tasks
 from .forward import _tail
 from .tables import ACTIONS, PROPERTIES, State
 from .web import ROBOT_ERRORS, failed
@@ -137,11 +153,41 @@ def _decode(entry):
             "type": kind, "settings": settings}
 
 
+def _head(id, time, days, enabled, map_id=0):
+    """The first six fields of an entry (EXTRAS §3.4)."""
+    week = "".join("1" if d in days else "0" for d in range(7))
+    return f"{id}-{int(enabled)}-{time}-{week}-{int(bool(days))}-{map_id}"
+
+
 def encode(id, time, days, enabled, suction, route, water, clean_type, times):
     """A whole-house entry (EXTRAS §3.4); mop effect is always 3 on this model."""
-    week = "".join("1" if d in days else "0" for d in range(7))
     mop = pack({"route": route, "custom": clean_type, "mop_effect": 3, "suction": suction, "times": times}, MOP)
-    return f"{id}-{int(enabled)}-{time}-{week}-{int(bool(days))}-0-{water}-{mop}-0"
+    return f"{_head(id, time, days, enabled)}-{water}-{mop}-0"
+
+
+# inferred: room and zone entries carry mode 0 and mop 0, as the §3.4 decode vectors do; the robot's own form for
+# these two fields is unpinned until the F9 live test reads back a written entry
+
+def encode_rooms(id, time, days, enabled, rooms, map_id=0):
+    """A rooms entry: one room code per room (ROOM layout), mop effect 3 and mop temperature 0 as whole-house."""
+    codes = ",".join(str(pack({**r, "mop_effect": 3}, ROOM)) for r in rooms)
+    return f"{_head(id, time, days, enabled, map_id)}-0-0-{codes}"
+
+
+def encode_shortcut(id, time, days, enabled, shortcut, map_id):
+    """A shortcut entry (tasks.md @41450700): mode 0, mop = shortcut id << 8, area 0."""
+    return f"{_head(id, time, days, enabled, map_id)}-0-{pack({'quick': shortcut}, MOP)}-0"
+
+
+def encode_cleangenius(id, time, days, enabled, smart_clean_mode, turbidity, room_ids, map_id):
+    """A CleanGenius entry (tasks.md @41447614): mop = mode | (8 + turbidity) << 4; area 0 or the room ids."""
+    mop = pack({"route": smart_clean_mode, "custom": 8 + turbidity}, MOP)
+    return f"{_head(id, time, days, enabled, map_id)}-0-{mop}-{','.join(map(str, room_ids)) or 0}"
+
+
+def encode_zones(id, time, days, enabled, zones):
+    """A zones entry: `D:` and the rectangles as compact JSON (decode splits at most 8 times, so `-` is safe)."""
+    return f"{_head(id, time, days, enabled)}-0-0-D:{json.dumps(zones, separators=(',', ':'))}"
 
 
 def docked(cache):
@@ -172,6 +218,30 @@ def _in(v, lo, hi):
     return type(v) is int and lo <= v <= hi  # type(): a bool is never an integer here (EXTRAS §3.1)
 
 
+def _zone_error(zones):
+    """EXTRAS §3.2 rectangle rules (add_zone and zone schedules): the error text, or None."""
+    if not (isinstance(zones, list) and 1 <= len(zones) <= 5):
+        return "zones: 1 to 5 rectangles"
+    for z in zones:
+        if not (isinstance(z, list) and len(z) == 4 and all(_in(v, -99999, 99999) for v in z)):
+            return "each zone is 4 integers of absolute value at most 99999"
+        if not (z[0] < z[2] and z[1] < z[3]):
+            return "each zone needs x1 < x2 and y1 < y2"
+    return None
+
+
+# one room of a rooms schedule: key -> (min, max). clean_type uses the room numbering of §3.4 (0 vacuum .. 3)
+ROOM_RULES = {"room": (1, 255), "times": (1, 3), "route": (1, 4), "suction": (0, 3), "clean_type": (0, 3),
+              "water": (1, 32)}
+MAX_ROOMS = 32  # as clean_segment (commands.MAX_ROOMS)
+
+
+def _rooms_ok(rooms):
+    return isinstance(rooms, list) and 1 <= len(rooms) <= MAX_ROOMS and all(
+        isinstance(r, dict) and set(r) == set(ROOM_RULES) and all(_in(r[k], *b) for k, b in ROOM_RULES.items())
+        for r in rooms) and len({r["room"] for r in rooms}) == len(rooms)
+
+
 def _bad(text):
     return 400, {"ok": False, "error": text}, {}
 
@@ -192,19 +262,36 @@ SCHEDULE_RULES = (  # EXTRAS §3.6: key, check, error text
     ("days", lambda v: isinstance(v, list) and all(_in(d, 0, 6) for d in v) and len(set(v)) == len(v),
      "days: distinct integers 0..6"),
     ("enabled", lambda v: type(v) is bool, "enabled: boolean"),
-    ("kind", lambda v: v == "house", 'kind: must be "house"'),
+    ("kind", lambda v: v in KIND_KEYS, 'kind: "house", "rooms", "zones", "shortcut" or "cleangenius"'),
     ("suction", lambda v: _in(v, 0, 3), "suction: integer 0..3"),
     ("route", lambda v: _in(v, 1, 4), "route: integer 1..4"),
     ("water", lambda v: _in(v, 1, 32), "water: integer 1..32"),
     ("clean_type", lambda v: _in(v, 1, 4), "clean_type: integer 1..4"),
     ("times", lambda v: _in(v, 1, 3), "times: integer 1..3"),
+    ("rooms", _rooms_ok, f"rooms: 1 to {MAX_ROOMS} objects with distinct room 1..255 and exactly times 1..3, "
+                         "route 1..4, suction 0..3, clean_type 0..3, water 1..32"),
+    ("shortcut", lambda v: _in(v, 1, 9999), "shortcut: integer 1..9999, a shortcut id of the robot"),
+    ("smart_clean_mode", lambda v: v in (2, 3) and type(v) is int, "smart_clean_mode: 2 or 3"),  # T types.py:807-812
+    ("turbidity", lambda v: v in (1, 2) and type(v) is int, "turbidity: 1 or 2"),
+    ("room_ids", lambda v: isinstance(v, list) and len(v) <= MAX_ROOMS and all(_in(r, 1, 255) for r in v)
+     and len(set(v)) == len(v), f"room_ids: up to {MAX_ROOMS} distinct integers 1..255"),
+    ("zones", lambda v: _zone_error(v) is None,
+     "zones: 1 to 5 rectangles [x1, y1, x2, y2], integers of absolute value at most 99999, x1 < x2, y1 < y2"),
 )
-SCHEDULE_KEYS = {k for k, _, _ in SCHEDULE_RULES} - {"id"}
+SCHEDULE_KEYS = {"time", "days", "enabled", "kind"}
+KIND_KEYS = {"house": {"suction", "route", "water", "clean_type", "times"}, "rooms": {"rooms"}, "zones": {"zones"},
+             "shortcut": {"shortcut"}, "cleangenius": {"smart_clean_mode", "turbidity", "room_ids"}}
+# the decoded type a replace may overwrite
+KIND_TYPE = {"house": "whole-house", "rooms": "rooms", "zones": "zones", "shortcut": "quick",
+             "cleangenius": "cleangenius"}
+ON_MAP = ("rooms", "shortcut", "cleangenius")  # kinds written with the selected map id
 
 
 class Extras:
-    def __init__(self, robot, store):
+    def __init__(self, robot, store, rooms=lambda: None, map_id=lambda: None):
         self.robot, self.store = robot, store
+        self.rooms = rooms  # room ids of the current map, or None (module docstring)
+        self.map_id = map_id  # the selected map id, or None (module docstring)
         self._lock = asyncio.Lock()  # EXTRAS §3.5 rule 1: one schedule read-backup-write-read at a time
         self._mopping = False  # EXTRAS §4.3 step 1: one mop-again press at a time
 
@@ -218,18 +305,19 @@ class Extras:
 
     async def _map_edit(self, obj):
         value = json.dumps(obj, separators=(",", ":"))
-        return _answer(await self.robot.call("action", {"siid": MAP_EDIT[0], "aiid": MAP_EDIT[1],
-                                                        "in": [{"piid": 4, "value": value}]}))
+        result = await self.robot.call("action", {"siid": MAP_EDIT[0], "aiid": MAP_EDIT[1],
+                                                  "in": [{"piid": 4, "value": value}]})
+        status, refused = (None, None) if failed(result) else replies.map_edit_reply(result)  # PLAN3 B2
+        if status == replies.REFUSED:
+            return 502, {"ok": False, "error": f"the robot refused the edit (value {refused})", "result": result}, {}
+        return _answer(result)
 
     async def add_zone(self, body):
         zones = body.get("zones")
         if set(body) != {"zones"} or not (isinstance(zones, list) and 1 <= len(zones) <= 5):
             return _bad('body must be exactly {"zones": [...]} with 1 to 5 rectangles')
-        for z in zones:
-            if not (isinstance(z, list) and len(z) == 4 and all(_in(v, -99999, 99999) for v in z)):
-                return _bad("each zone is 4 integers of absolute value at most 99999")
-            if not (z[0] < z[2] and z[1] < z[3]):
-                return _bad("each zone needs x1 < x2 and y1 < y2")
+        if why := _zone_error(zones):
+            return _bad(why)
         value = self.robot.cache.get(STATE, (None,))[0]
         try:
             state = State(value) if type(value) is int else None
@@ -313,11 +401,35 @@ class Extras:
         return (before, found), None
 
     async def schedule(self, body):
-        if not SCHEDULE_KEYS <= set(body) <= SCHEDULE_KEYS | {"id"}:
-            return _bad(f"body keys: {', '.join(sorted(SCHEDULE_KEYS))}, optional id")
+        kind = body.get("kind") if isinstance(body.get("kind"), str) else None  # a list or object is not hashable
+        need = SCHEDULE_KEYS | KIND_KEYS.get(kind, set())
+        if kind not in KIND_KEYS or not need <= set(body) <= need | {"id"}:
+            return _bad(f"body keys: {', '.join(sorted(SCHEDULE_KEYS))}, optional id, and by kind: house "
+                        f"{', '.join(sorted(KIND_KEYS['house']))}; rooms rooms; zones zones; shortcut shortcut; "
+                        f"cleangenius {', '.join(sorted(KIND_KEYS['cleangenius']))}")
         for key, ok, text in SCHEDULE_RULES:
             if key in body and not ok(body[key]):
                 return _bad(text)
+        # checked before the read: a refused request sends nothing
+        wanted = {r["room"] for r in body["rooms"]} if kind == "rooms" else set(body.get("room_ids", ()))
+        if wanted:
+            on_map = self.rooms()
+            if on_map is None:
+                return _conflict("no map yet: room ids cannot be checked")
+            missing = sorted(wanted - {int(i) for i in on_map})
+            if missing:
+                return _bad(f"rooms not on the current map: {missing}")
+        map_id = self.map_id()
+        if kind in ON_MAP and not _in(map_id, 0, 1 << 31):
+            return _conflict("no selected map known yet: the schedule needs its map id")
+        if kind == "shortcut":  # a fresh 4.48 read: a 4/8 edit writes no property, so the cache can lag
+            items = await self.robot.get_properties([tasks.SHORTCUTS])
+            known = tasks.shortcuts(next((it.get("value") for it in items if isinstance(it, dict) and it.get("code") == 0
+                                          and (it.get("siid"), it.get("piid")) == tasks.SHORTCUTS), None))
+            if known is None:
+                return _conflict("no shortcut list (4.48) from the robot yet")
+            if body["shortcut"] not in {s["id"] for s in known}:
+                return _bad(f"shortcut {body['shortcut']} is not in the robot's shortcut list")
         target = body.get("id")
         async with self._lock:
             fresh, error = await self._fresh(target)
@@ -328,15 +440,26 @@ class Extras:
                 if old is None:
                     return _bad(f"no schedule with id {target}")
                 d = decode(old)
-                if d["type"] != "whole-house" or d["enable"] == 3:
-                    return _conflict(f"schedule {target} is not an editable whole-house entry")
+                if d["type"] != KIND_TYPE[kind] or d["enable"] == 3:  # a replace never changes the kind
+                    return _conflict(f"schedule {target} is not an editable {KIND_TYPE[kind]} entry")
             elif len(entries(before)) >= MAX_SCHEDULES:
                 return _conflict(f"the robot already has {MAX_SCHEDULES} schedules")
             else:
                 target = max(ids(before), default=0) + 1
                 if target > 9999:
                     return _conflict("no free schedule id")
-            entry = encode(target, **{k: body[k] for k in SCHEDULE_KEYS - {"kind"}})
+            common = {k: body[k] for k in ("time", "days", "enabled")}
+            if kind == "house":
+                entry = encode(target, **common, **{k: body[k] for k in KIND_KEYS["house"]})
+            elif kind == "rooms":
+                entry = encode_rooms(target, **common, rooms=body["rooms"], map_id=map_id)
+            elif kind == "shortcut":
+                entry = encode_shortcut(target, **common, shortcut=body["shortcut"], map_id=map_id)
+            elif kind == "cleangenius":
+                entry = encode_cleangenius(target, **common, map_id=map_id,
+                                           **{k: body[k] for k in KIND_KEYS["cleangenius"]})
+            else:
+                entry = encode_zones(target, **common, zones=body["zones"])
             return await self._write(before, target, entry)
 
     async def schedule_enable(self, body):

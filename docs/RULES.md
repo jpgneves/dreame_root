@@ -27,6 +27,9 @@ Every rule must be enforced in code, not only in docs. The debug command endpoin
 - `vendor_lic` with vendor `tx` needs non-empty `productKey`, `deviceName` and `deviceSecret` (valid base64). The firmware does not validate them, and a bad licence crash-loops the video service [unverified].
 - Back up the current licence before the first switch (VIDEO.md §5.2).
 
+### R4a. Setup licence (the only widening, PHASE2 §B2)
+- `vendor_lic` is also accepted from the internal origin when, and only when, the canonical params are byte-equal to (a) the generated `tx` licence in `/data/setup.json`, or (b) the stored backup of the robot's original licence (`/data/secrets/licence_backup.json`), and a backup file exists. R4's field checks still apply to (a). The debug path is unchanged.
+
 ### R5. Firmware text and vendor strings are data
 - Anything the robot or the integration sends (topics, JSON, file names, log packs) is parsed as data. Never execute it and never interpolate it into shell commands.
 - Validate file names against strict patterns before using them as paths. Resolve paths and keep them under the data folder.
@@ -66,6 +69,41 @@ Only rewrite the MOVA names listed in PROTOCOL.md §1 (and the Tencent names whe
 - The same service holds other test and factory switches (99.1, 99.9, 99.25, 99.35 test status, 99.11 debug, 99.28 pairing, 99.51, 99.90); what writing them does is unverified [inferred: same risk].
 - The guard denies every `set_properties` item and every `action` on siid 99, from every origin, debug endpoint included. Reads stay allowed.
 
+### R13. Map edits: closed key table (PHASE2 §B2)
+- Action 6/2 carries exactly one `in` item, piid 4, a string holding a JSON object without duplicate keys. Every top-level key is in a closed table (`guard.FREE_KEYS`, `guard.TICKET_KEYS`); any other key is denied. The guard publishes its own canonical re-serialisation, never the caller's string.
+- Phase 3: `asa` and `hide_sneak` (low-lying areas) are free keys. `carpetmaterial` and `carpettassel` are denied: the app never sends them. `cm` passes only as an empty object with a plain integer `mapid` from 0 to 2^31 - 1, ticket or not: `mapid` -1 deletes the open temporary map.
+- Phase 3 slice F: `mapfurniture_v2` (the full furniture list of a saved map that carries `funiture_info`) and `obstacleconfirm` (pet furniture confirmed from an obstacle photo) are free keys. The v1 `mapfurniture`/`mfet` form is denied: mova-local does not build it.
+- A 6/2 reply counts as done only when no `out` item has piid 6 above 0 (the app's own check). Above 0 the edit is refused: the route answers 502 and the journal line is voided. No piid 6 item: accepted and logged "map edit reply unconfirmed" until live test T0 shows the shape [unverified].
+
+### R14. Tickets for irreversible calls
+- The ticket keys of a 6/2 edit (`msr`, `dsrid`, `cw`, `cm`), a write of 6.10 and a mapping start (4/1 with piid 1 = 21, or piid 1 = 2 and piid 10 = `"3"`) need a one-use ticket: `guard.issue_edit(kind, digest)`, sha256 of the canonical params, valid 120 s. Honoured from the internal origin only; from the relay and the debug endpoint these calls are denied. Tickets are issued only by ingress routes after a typed confirmation (PHASE2 §B4).
+- Phase 3 adds three ticket kinds: `pin` (PIN change, R17), `shortcut` (shortcut delete, R17) and `multi_floor` (6.7 write, R18).
+
+### R15. Map restore only from our own vault
+- 6.10 passes only as the single item of its call, with exactly `map_id` (int) and `map_url`, and `map_url` equal to `http://<advertise_host>:<upload_http_port>/mapvault/<name>` for a name the vault issued under the same ticket. 6.16 (restore from data) is denied from every origin.
+
+### R16. Engineering switches
+- `set_properties` on siid 28 piids 23, 26, 31, 33, 34, 41, 79, 85, 93, 94, 103, 108 (health-check and alarm blocking, sensor shielding, test, demo, store and memory-reset switches) is denied from every origin [inferred from their names; on fw 4.3.9 the first six exist, the others answer code -1].
+- Phase 3: 28.13 (obstacle video overlay) and 28.35 are debug-page writes in the app; they are denied too. Reads stay allowed.
+
+### R17. Secrets and lock-outs stay internal
+- Action 10001/5 (licence read: its reply holds the device secret), action 10001/4 (camera PIN: only the internal PIN verify is sent; setting a PIN can lock the camera) and action 4/8 (shortcuts) pass from the internal origin only, never from the relay or the debug endpoint. A debug `vendor_lic` push also needs the stored licence backup.
+- On siid 10001 only actions 1 to 5 are sent (video, audio, fill light, PIN, licence read). Action 10001/7 is the vendor override on the app's debug page and is denied, and no 10001 property is ever written.
+- 10001/4 is one item. Piid 1102 is the PIN verify (keys among `oldcode`, `lazymode`, `session`). Piid 1101 (PIN change) needs a ticket of kind `pin` and exactly `oldcode`, `newcode`, `session`. Every other piid is denied from every origin: 1103 removes the PIN and deletes the pictures, 1104 arms the button reset.
+- 4/8 is one piid 10 item holding `{"cmd", "params"}`. `cmd` is one of `EDIT_COMMAND`, `GET_COMMANDS`, `GET_COMMAND_BY_ID`, `GET_COMMAND_AREA_IDS`; `params` is an object. `EDIT_COMMAND` needs `type` as an integer 1 to 4, and type 4 (delete a shortcut, class X) needs a ticket of kind `shortcut`.
+- A wrong PIN answer (1102 reply `{"code": 1}`) or a locked camera (`{"code": 3}`) stops every further verify: the add-on keeps a latch in `pin_latch.json` until the PIN changes or the latch is cleared. Five wrong verifies lock the camera. An unknown reply shape is logged and video goes on as before [unverified until T0].
+
+### R18. Multi-floor switch
+- A write of 6.7 (multi-floor maps) goes alone in its call, value 0 or 1, with a ticket of kind `multi_floor`, so from the internal origin only. With it off, deleting one map deletes all of them.
+
+### R19. No automation
+- Action 4/1 with piid 1 = 28 (automation: the app reaches it only from its debug page and its AI chat) is denied from every origin. Piid 1 of 4/1 must be a plain integer from 0 to 65535: a string, a float or a larger number is denied, because the firmware may read `"0x1c"` or a 32-bit wrap as 28 or 21.
+
+### R20. Camera fill light, tease sounds, time zone
+- Action 10001/3 is one piid 9 item whose value is `{"value": "40"}` to `{"value": "101"}` (a string; 101 = auto), with an optional `session`. Anything else is denied.
+- Action 7/2 takes no input (test sound) or one piid 4 item with a sound 684 to 688 (meow, woof, footsteps, purring, tick-tock).
+- `miIO.config_tz` is sent from the internal origin only, with exactly `{"tz": <IANA zone name>}`.
+
 ## 2. Config options
 
 Option names are proposals. Defaults are the values that work for this robot.
@@ -84,42 +122,45 @@ Option names are proposals. Defaults are the values that work for this robot.
 ### Network
 | Option | Type | Default | Purpose |
 |---|---|---|---|
-| `advertise_host` | str | required | `<HA_IP>`, reachable by the robot; used in `bindDomain` and upload URLs |
+| `advertise_host` | str? | `""` | `<HA_IP>`, reachable by the robot; used in `bindDomain`, upload URLs and the DNS answers. Empty = the primary address from the Supervisor's network info, else the default-route address (shown on the setup page) |
 | `broker_port` | port | `19974` | robot MQTT (TLS); also the port in `bindDomain` |
 | `api_port` | port | `13267` | integration HTTPS API |
 | `upload_http_port` | port | `19980` | robot uploads, plain HTTP |
-| `upload_https_port` | port? | `8443` | robot uploads, HTTPS (robot rejects our cert, so off by default) |
-| `upload_scheme` | list(http\|https) | `http` | which upload URL the robot gets |
-| `web_port` | port | `8099` | UI, camera streams, diagnostics (ingress) |
+| `web_port` | port | `8099` | UI, camera streams, diagnostics (ingress). Binds 127.0.0.1 and the Supervisor network address only (PHASE2 §C3) |
+| `integration_api` | bool | `false` | the Tasshack integration's HTTPS API on `api_port` and its broker clients. Off: 13267 does not listen and the broker refuses every client id but the robot's |
+| `dns` | list(off\|on) | `off` | built-in DNS on `advertise_host`:53/udp for the robot's cloud names (PHASE2 §D3). Not a house resolver |
 
 ### TLS
 | Option | Type | Default | Purpose |
 |---|---|---|---|
-| `tls_cert_file` | str | required | PEM chain for broker, API and HTTPS upload; user-supplied, outside the repo (PROTOCOL.md §3) |
-| `tls_key_file` | str | required | matching private key; user-supplied |
+| `tls_cert_file` | str? | `""` | PEM chain for the broker and the API; user-supplied, outside the repo (PROTOCOL.md §3) |
+| `tls_key_file` | str? | `""` | matching private key; user-supplied. Both empty (and none uploaded on the setup page) = setup mode: only the web port, the checks and the DNS run |
 
 ### HA MQTT discovery (optional)
 | Option | Type | Default | Purpose |
 |---|---|---|---|
-| `mqtt_host` | str? | `""` | HA's MQTT broker. Empty = no discovery entities. |
+| `mqtt_host` | str? | `""` | HA's MQTT broker. Empty = the Supervisor's `mqtt` service (the Mosquitto add-on) with its port, user and password; a service name this container cannot resolve becomes 127.0.0.1. No service and no value = no discovery entities. |
 | `mqtt_port` | port | `1883` | |
 | `mqtt_username` | str? | `""` | |
 | `mqtt_password` | password? | `""` | |
 | `discovery_prefix` | str | `homeassistant` | |
-| `discovery_set` | list(extras\|all) | `extras` | `extras` = only what the integration lacks (antiscalant sensor + reset). `all` = the full set in §3. Running `all` beside the integration duplicates entities [unverified]. |
+| `discovery_set` | list(extras\|all) | `all` | `all` = the full set in §3 (the default since 0.2.0, when the integration API went off by default). `extras` = only what the Tasshack integration lacks (antiscalant sensor + reset), for setups that still run it with `integration_api` on. |
 
 ### Behaviour switches
 | Option | Type | Default | Purpose |
 |---|---|---|---|
 | `synthetic_iframe` | bool | `false` | serve a saved-map I-frame when the robot is docked (HA-INTEGRATION.md §5.2) |
 | `select_saved_map_before_room_clean` | bool | `false` | PROTOCOL.md §9 |
+| `map_layout` | str? | `""` | saved-map pixel layout `A`, `B` or `C` (ENTITIES.md §6.3); empty = picked from the map's tail |
 | `obstacle_photos` | bool | `true` | answer `getDeiviceFile` via one 4/6 per photo (HA-INTEGRATION.md §7) |
+| `map_destructive` | bool | `false` | class X map edits (merge, split, delete, temporary map, restore, mapping) on the ingress page. Q1 passed live 06/12 (restore of a vault archive brought a renamed room back, map image byte-identical); merge and split passed live 06/12 (then a restore to the pre-test archive); delete, temporary map and mapping are not tested live. Per-room settings (cleanset) and the cleaning order were found cleared after the run that included them, and were written back by hand. Each one takes a vault backup first |
 
 ### Camera
 | Option | Type | Default | Purpose |
 |---|---|---|---|
 | `camera_pin` | password? | `""` | PIN; needed by every camera path |
-| `rt_url` | str? | `""` | hub FLV URL, e.g. `http://<HUB_IP>:8080/live.flv`. Empty = real-time off. Use `str?`, not `url?` (R11). |
+| `camera_pin_change` | bool | `false` | the PIN change on the ingress page. The PIN must then live in `setup.json`, not in `camera_pin`. T5 passed live 06/12 (old to new and back, video after each) |
+| `rt_url` | str? | `""` | hub FLV URL. Empty with `hub` on = the built-in hub, `http://127.0.0.1:18080/live.flv`; empty with `hub` off = real-time off. Use `str?`, not `url?` (R11). |
 | `ledger_import_file` | str? | `""` | a list of robot paths already requested by an earlier setup (one `/data/...` path per line, e.g. under `/ssl/mova_local/`). Merged into the ledger at every start, before anything listens; a bad file stops the start (R3). |
 
 ### Built-in Tencent hub (optional)
@@ -127,7 +168,11 @@ Option names are proposals. Defaults are the values that work for this robot.
 |---|---|---|---|
 | `tx_product_key` | str? | `""` | `<PK>` |
 | `tx_device_name` | str? | `""` | `<DN>` |
-| `tx_device_secret` | password? | `""` | `<SECRET>`. All three set = start the PSK broker on 8883 [observed]. |
+| `tx_device_secret` | password? | `""` | `<SECRET>` (base64, 16 bytes or more) |
+| `hub` | bool | `false` | run the built-in hub in this add-on: TLS-PSK broker on 8883, STUN on 20002/udp, hub HTTP on 127.0.0.1:18080 (PHASE2 §C) |
+| `hub_passthrough` | str? | `""` | `host:port` for 8883 peers that are not the robot (another add-on moved off 8883); empty = they are closed |
+
+The `tx_*` triple, `advertise_host`, `device_ip`, `camera_pin`, `dns` and the TLS pair may instead come from `/data/setup.json` (the setup page); a non-empty option wins, group by group.
 
 ### Other
 | Option | Type | Default | Purpose |
@@ -144,6 +189,13 @@ Option names are proposals. Defaults are the values that work for this robot.
 | `map_path.txt` | collected path |
 | `device_id` | if learned, not configured |
 | `live/` | HLS segments, throwaway |
+| `setup.json` | values the setup page manages (0600) |
+| `pin_latch.json` | the last wrong or locked PIN answer (code, failed tries, a hash that tells a changed PIN apart; never the PIN). While it holds, no PIN verify is sent |
+| `secrets/licence_backup.json` | the robot's original camera licence, read once (0600, never served again) |
+| `tls/` | an uploaded certificate pair (0600) |
+| `map_edits.jsonl` | class R map edits with their inverse (undo list) |
+| `room_edits.jsonl` | per-room settings, order and floor edits with their inverse |
+| `mapvault/` | copies of the robot's recovery uploads (PHASE2 §B3) |
 
 ## 3. HA MQTT discovery entities
 

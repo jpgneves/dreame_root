@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>mova-local setup</title>
+<link rel="stylesheet" href="setup.css">
+<script src="setup.js" defer></script>
+</head>
+<body>
+<main>
+<h1>mova-local setup</h1>
+<p><a href="map">Open the map editor</a></p>
+<p class="lead">Opening this page only reads. Nothing changes until you press a button.</p>
+<p id="status" class="msg" aria-live="polite"></p>
+
+<section id="restart-banner" class="banner" hidden>
+  <p><strong>Restart needed.</strong> A saved change takes effect after the add-on restarts.</p>
+  <button type="button" id="btn-restart-top">Restart the add-on</button>
+</section>
+
+<section aria-labelledby="h-preflight">
+  <h2 id="h-preflight">1. Pre-flight checks</h2>
+  <p>Each check says what failed and what to do. Failed checks come first.</p>
+  <p id="pf-summary" class="msg"></p>
+  <ul id="pf-list" class="checks"></ul>
+  <div class="row">
+    <button type="button" id="btn-preflight">Run the checks again</button>
+    <button type="button" id="btn-watch">Watch for the robot (up to 3 min)</button>
+  </div>
+</section>
+
+<section aria-labelledby="h-settings">
+  <h2 id="h-settings">2. Settings</h2>
+  <p>A value set in the add-on options wins over this page; such fields are locked here.</p>
+  <div class="field">
+    <label for="in-advertise">Address of this machine on your network (advertise_host)</label>
+    <input id="in-advertise" type="text" autocomplete="off" spellcheck="false">
+    <span id="src-advertise_host" class="hint"></span>
+  </div>
+  <div class="field">
+    <label for="in-device-ip">Robot address to pin (device_ip, empty for none)</label>
+    <input id="in-device-ip" type="text" autocomplete="off" spellcheck="false">
+    <span id="src-device_ip" class="hint"></span>
+  </div>
+  <div class="field">
+    <label for="in-pin">Camera PIN set in the vendor app (4 to 12 digits; leave empty to keep it)</label>
+    <input id="in-pin" type="password" inputmode="numeric" autocomplete="off">
+    <span id="src-camera_pin" class="hint"></span>
+  </div>
+  <div class="field">
+    <label for="in-dns">Built-in DNS (answers only the robot's names)</label>
+    <select id="in-dns">
+      <option value="off">off</option>
+      <option value="on">on</option>
+    </select>
+    <span id="src-dns" class="hint"></span>
+  </div>
+  <button type="button" id="btn-settings">Save settings</button>
+  <p id="settings-msg" class="msg" aria-live="polite"></p>
+</section>
+
+<section aria-labelledby="h-cert">
+  <h2 id="h-cert">3. Certificate</h2>
+  <p>The robot only talks to a broker whose certificate chain it accepts. This project cannot supply one: without
+     such a chain the add-on cannot work. Files are checked, stored privately and never shown again.</p>
+  <p id="cert-state" class="msg"></p>
+  <h3>Upload two PEM files</h3>
+  <div class="field">
+    <label for="in-cert-file">Certificate chain (PEM)</label>
+    <input id="in-cert-file" type="file">
+  </div>
+  <div class="field">
+    <label for="in-key-file">Private key (PEM, without passphrase)</label>
+    <input id="in-key-file" type="file">
+  </div>
+  <button type="button" id="btn-cert-upload">Upload and check</button>
+  <h3>Or use files under /ssl</h3>
+  <div class="field">
+    <label for="in-cert-path">Certificate path under /ssl</label>
+    <input id="in-cert-path" type="text" autocomplete="off" spellcheck="false">
+  </div>
+  <div class="field">
+    <label for="in-key-path">Key path under /ssl</label>
+    <input id="in-key-path" type="text" autocomplete="off" spellcheck="false">
+  </div>
+  <button type="button" id="btn-cert-paths">Check and use these paths</button>
+  <p id="cert-msg" class="msg" aria-live="polite"></p>
+  <p>After a restart, press "Watch for the robot" in step 1: it tells apart no connection (DNS or firewall),
+     a refused TLS handshake (the robot does not accept this chain) and connected.</p>
+</section>
+
+<section aria-labelledby="h-dns">
+  <h2 id="h-dns">4. DNS for the robot</h2>
+  <p>The robot must get this machine's address for its cloud names. Copy the block for your router or DNS
+     server. Only these exact names are listed.</p>
+  <p id="recipes-note" class="msg"></p>
+  <div id="recipes"></div>
+  <p>Still to do by hand: make the robot use that DNS server (router or DHCP setting), and block the robot's
+     internet access, or real-time video falls back to fixed addresses. With "Built-in DNS" on, this add-on
+     answers these names only; it is not a resolver for the whole house.</p>
+</section>
+
+<section aria-labelledby="h-video">
+  <h2 id="h-video">5. Real-time video licence (optional)</h2>
+  <p>This replaces the robot's camera licence with one this add-on makes. While it is replaced, live video in the
+     vendor app does not work. A wrong licence makes the robot's video service restart in a loop, so the order
+     below matters. Near-live clips need none of this.</p>
+  <p id="lic-state" class="msg"></p>
+
+  <h3>5a. Back up the original licence</h3>
+  <p>Read once from the robot and stored privately. The file is offered once as a download for your password
+     manager: save it before you reload or leave this page.</p>
+  <button type="button" id="btn-backup">Read and back up the licence</button>
+  <button type="button" id="btn-download" hidden>Download the backup (once)</button>
+  <p id="backup-msg" class="msg" aria-live="polite"></p>
+  <pre id="backup-shape" hidden></pre>
+
+  <h3>5b. Generate a new licence</h3>
+  <div class="field check">
+    <input id="in-replace" type="checkbox">
+    <label for="in-replace">Replace the licence already generated</label>
+  </div>
+  <button type="button" id="btn-generate">Generate</button>
+  <p id="generate-msg" class="msg" aria-live="polite"></p>
+
+  <h3>5c. Restart the add-on</h3>
+  <p>Required between generate and switch: the hub must run with the new licence before the robot gets it. Then
+     add the new DNS name (step 4) and run the checks (step 1).</p>
+  <button type="button" id="btn-restart">Restart the add-on</button>
+  <p id="restart-msg" class="msg" aria-live="polite"></p>
+
+  <h3>5d. Switch the robot to the new licence</h3>
+  <p id="switch-gate" class="msg"></p>
+  <div class="field">
+    <label for="in-switch">Type SWITCH to confirm</label>
+    <input id="in-switch" type="text" autocomplete="off" spellcheck="false">
+  </div>
+  <button type="button" id="btn-switch" disabled>Switch</button>
+  <p id="switch-msg" class="msg" aria-live="polite"></p>
+
+  <h3>5e. Roll back to the original licence</h3>
+  <p>Pushes the stored backup back to the robot, unchanged. The robot must be docked with no task open.</p>
+  <div class="field">
+    <label for="in-rollback">Type ROLLBACK to confirm</label>
+    <input id="in-rollback" type="text" autocomplete="off" spellcheck="false">
+  </div>
+  <button type="button" id="btn-rollback" disabled>Roll back</button>
+  <p id="rollback-msg" class="msg" aria-live="polite"></p>
+</section>
+
+<section aria-labelledby="h-camera">
+  <h2 id="h-camera">6. Camera PIN</h2>
+  <p>Five wrong PINs lock the robot's camera until someone resets it at the robot. After the first wrong or locked
+     answer, this add-on stops checking the PIN, so video stays off until you clear the stop below.</p>
+  <p id="pin-state" class="msg" aria-live="polite"></p>
+  <p>Clear the stop only after you fixed the PIN in step 2 (or in the vendor app): the next check uses one try.</p>
+  <button type="button" id="btn-pin-clear">Clear the stop</button>
+  <p id="pin-clear-msg" class="msg" aria-live="polite"></p>
+
+  <div id="pin-change" hidden>
+    <h3>Change the camera PIN</h3>
+    <p>The robot checks the current PIN, then gets the new one. If its answer is lost, the add-on tries the new PIN
+       once, then the old one once. One change per 10 minutes.</p>
+    <p id="pin-change-gate" class="msg"></p>
+    <div class="field">
+      <label for="in-new-pin">New PIN (4 digits)</label>
+      <input id="in-new-pin" type="password" inputmode="numeric" maxlength="4" autocomplete="off">
+    </div>
+    <div class="field">
+      <label for="in-new-pin-again">New PIN again</label>
+      <input id="in-new-pin-again" type="password" inputmode="numeric" maxlength="4" autocomplete="off">
+    </div>
+    <div class="field check">
+      <input id="in-pin-stored" type="checkbox">
+      <label for="in-pin-stored">The new PIN is saved in my password manager</label>
+    </div>
+    <button type="button" id="btn-pin-change" disabled>Change the PIN</button>
+    <p id="pin-change-msg" class="msg" aria-live="polite"></p>
+  </div>
+</section>
+</main>
+</body>
+</html>

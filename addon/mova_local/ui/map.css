@@ -1,0 +1,67 @@
+:root { color-scheme: light dark; --ink: #1d2733; --muted: #5b6673; --bg: #ffffff; --line: #c9d1da;
+  --nogo: #c62828; --nomop: #1565c0; --wall: #6a1b9a; --split: #ef6c00; --robot: #2e7d32; --focus: #0b57d0;
+  --sill: #00796b; --curtain: #ad1457; --low: #5d4037; --carpet: #827717; --furn: #546e7a; }
+@media (prefers-color-scheme: dark) {
+  :root { --ink: #e6ebf0; --muted: #a9b3be; --bg: #15191e; --line: #3a434d;
+    --nogo: #ff6b6b; --nomop: #64b5f6; --wall: #ce93d8; --split: #ffb74d; --robot: #81c784; --focus: #8ab4f8;
+    --sill: #4db6ac; --curtain: #f48fb1; --low: #bcaaa4; --carpet: #d4e157; --furn: #b0bec5; }
+}
+body { margin: 0; padding: 1rem; font: 16px/1.45 system-ui, sans-serif; color: var(--ink); background: var(--bg); }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 1rem; }
+h1 { margin: 0; font-size: 1.5rem; }
+h2 { margin: 1.5rem 0 .5rem; font-size: 1.2rem; border-bottom: 1px solid var(--line); }
+h3 { margin: 1rem 0 .25rem; font-size: 1rem; }
+section { max-width: 72rem; }
+.note, .hint { color: var(--muted); }
+.warn { font-weight: 600; border-left: 4px solid var(--nogo); padding-left: .5rem; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; margin: .4rem 0; }
+button, input, select { font: inherit; }
+button { padding: .3rem .7rem; border: 1px solid var(--line); border-radius: 6px; background: transparent;
+  color: inherit; cursor: pointer; }
+button:disabled, fieldset:disabled { opacity: .55; cursor: not-allowed; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+input[type="number"] { width: 7rem; }
+fieldset { border: 1px solid var(--line); border-radius: 8px; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; }
+th, td { border-bottom: 1px solid var(--line); padding: .3rem .5rem; text-align: left; vertical-align: top; }
+td .row { margin: 0; }
+caption { text-align: left; color: var(--muted); }
+
+#stage { position: relative; display: inline-block; width: min(100%, 48rem); border: 1px solid var(--line); }
+#map-img { display: block; width: 100%; height: auto; image-rendering: pixelated; }
+#overlay { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+#overlay text { fill: var(--ink); paint-order: stroke; stroke: var(--bg); stroke-width: .2em; }
+#overlay rect, #overlay line, #overlay circle, #overlay ellipse { vector-effect: non-scaling-stroke; }
+
+.no-go { fill: var(--nogo); fill-opacity: .18; stroke: var(--nogo); stroke-width: 3; }
+.no-mop { fill: var(--nomop); fill-opacity: .12; stroke: var(--nomop); stroke-width: 2; stroke-dasharray: 8 4; }
+.wall { stroke: var(--wall); stroke-width: 6; stroke-linecap: round; }
+.split { stroke: var(--split); stroke-width: 4; stroke-dasharray: 2 6; stroke-linecap: round; }
+.sill { stroke: var(--sill); stroke-width: 5; stroke-linecap: butt; }
+.sill-no { stroke: var(--sill); stroke-width: 5; stroke-dasharray: 10 4; }
+.ramp { fill: var(--sill); fill-opacity: .12; stroke: var(--sill); stroke-width: 2; stroke-dasharray: 2 3; }
+.curtain { stroke: var(--curtain); stroke-width: 4; stroke-dasharray: 12 3 2 3; }
+.low { fill: var(--low); fill-opacity: .15; stroke: var(--low); stroke-width: 4; stroke-dasharray: 1 0; }
+.carpet { fill: var(--carpet); fill-opacity: .2; stroke: var(--carpet); stroke-width: 2; stroke-dasharray: 3 2; }
+.furniture { fill: var(--furn); fill-opacity: .35; stroke: var(--furn); stroke-width: 2; }
+.cruise { fill: var(--focus); stroke: var(--bg); stroke-width: 1; }
+.removed { opacity: .35; }
+.changed { stroke-dasharray: 4 3; }
+.drag { fill: none; stroke: var(--focus); stroke-width: 2; stroke-dasharray: 6 3; }
+.robot, .dock { fill: var(--robot); stroke: var(--bg); stroke-width: 2; }
+.dock { fill: var(--muted); }
+.room-label.hidden-room { font-style: italic; }
+
+.legend { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: .3rem 1.2rem; }
+.swatch { display: inline-block; width: 1.6rem; height: .9rem; margin-right: .4rem; vertical-align: middle;
+  border: 3px solid var(--nogo); }
+.swatch.no-mop { border: 2px dashed var(--nomop); }
+.swatch.wall { height: 0; border: 3px solid var(--wall); }
+.swatch.split { height: 0; border: 3px dotted var(--split); }
+.swatch.sill { height: 0; border: 3px solid var(--sill); }
+.swatch.ramp { border: 2px dotted var(--sill); }
+.swatch.curtain { height: 0; border: 3px dashed var(--curtain); }
+.swatch.low { border: 3px double var(--low); }
+.swatch.carpet { border: 2px dashed var(--carpet); }
+.swatch.furniture { border: 2px solid var(--furn); }

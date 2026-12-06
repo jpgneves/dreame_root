@@ -269,6 +269,8 @@ def test_tts_path_outside_the_pattern_is_not_fetched(tls_files, tmp_path, monkey
 
     async def go():
         async with setup(tls_files, tmp_path, monkeypatch, sup=sup) as (app, c, order, seen, hub):
+            calls.clear()  # start-up's own Supervisor reads are not the say's
+            seen.clear()
             status, body, _ = await post(app, {"message": "hi"})
             assert status == 502 and body["ok"] is False
             assert len(calls) == 1 and calls[0].endswith("/core/api/tts_get_url")

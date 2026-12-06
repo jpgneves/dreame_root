@@ -28,7 +28,7 @@ Python 3.12+, asyncio. Deps: stdlib only (own HTTP server `httpd.py`, own MQTT c
 | `web.py` | 8099 state, diagnostics, guarded debug command, ingress prefix strip | stdlib `httpd` app |
 | `camera.py` (release 2) | Session, PIN, clip loop → HLS, real-time viewer counting | `clip_loop`, `open_viewer/close_viewer` |
 | `tables.py` | Property, action, enum ids | data only |
-| `hub/` (release 3) | Optional: in-process TLS-PSK broker (Python 3.13+), responder, STUN, FLV server, `rt_pull` wrapper | own entry point |
+| `hub/` (release 3) | Optional: in-process TLS-PSK broker (Python 3.13+), responder, STUN, FLV server, own xp2p client (`hub/xnet`, no vendor library) | own entry point |
 
 Design decisions vs the reference behaviour:
 - No generic fan-out: non-robot clients are receive-only; only `robot.py` writes `/ctrl/` and `/result/`; only the `device_<DID>` session feeds `forward.py` (*inferred*).
@@ -155,3 +155,7 @@ Path: robot mic (intercom audio, VIDEO.md) → speech-to-text → conversation a
 ## 10. App extras and voice (EXTRAS.md)
 
 `docs/EXTRAS.md` specifies the features users of the reference add-on rely on: the `/api/extras/*` endpoints (extra zone, obstacle ignore, schedules), extra discovery entities (mop again, skip area, find pet, test sound, schedules, extra-zone and second-clean status, voice-pack select), local voice packs, `/api/say` and the push-to-talk `/api/assistant`. Build it after slice 13, in the five slices listed at its end; slices 4 and 5 are live-tested only against an external hub, because the in-repo hub has no `POST /talk`. For the assistant it specifies the request-driven design the current HA consumer uses (STT, agent and TTS entity ids in each request); the pipeline options of §9 stay future work. Not ported: everything on siid 99 in the reference (pair station, self-checks, log upload; R12) and reading the robot's Wi-Fi list (it would make the add-on request saved Wi-Fi passwords).
+
+## 11. Own entities (ENTITIES.md)
+
+`docs/ENTITIES.md` specifies the `discovery_set: all` entities that replace the Tasshack integration (vacuum, sensors, selects, buttons, the map camera), the cut-over and rollback, and the build order in its §11. It supersedes RULES §3.3.

@@ -83,7 +83,7 @@ The loop runs while viewers poll. Constants [observed]:
 ### 5.1 Parts
 1. Robot: switched to vendor `tx` with our own licence (§5.2). Its Tencent SDK (`vm_tx`) then connects to the local hub instead of Tencent.
 2. Local Tencent hub on `<HUB_IP>`: a TLS-PSK MQTT broker, a responder, a STU server and an HTTP-FLV server (§5.3-5.6).
-3. Tencent's app-side xp2p client library: proprietary, downloaded by the user, never shipped (§5.6).
+3. An xp2p client: our own (`mova_local.hub.xnet`, stdlib only), or a user build of the C wrapper around Tencent's proprietary app-side library, which is never shipped (§5.6).
 4. The add-on drives the robot's encoder (PIN, monitor start, keep-alive, end) and proxies the FLV to HA (§5.7).
 
 The hub can run beside the add-on (separate container or host, amd64) or inside it. The reference has an optional TLS-PSK broker in its image, but its live setup used a separate host [observed].
@@ -121,7 +121,7 @@ Responder (subscribes on loopback):
 | `$thing/up/<kind>/<PK>/<DN>` with method `get_status` | `$thing/down/<kind>/<PK>/<DN>` | `{"method":"get_status_reply","clientToken":<echo>,"code":0,"status":"success","data":{"reported":{},"control":{}}}` |
 | `$thing/up/<kind>/<PK>/<DN>`, any other method `m` | `$thing/down/<kind>/<PK>/<DN>` | `{"method":"<m>_reply","clientToken":<echo>,"code":0,"status":"success"}` |
 
-- Capture: whenever a payload carries `"_sys_xp2p_info": "<value>"` (a property report, format `XP2P<base64>%<sdk version>`), store the latest value atomically (temp file, then rename). The robot re-reports at least every 60 s [unverified].
+- Capture: whenever a payload carries `"_sys_xp2p_info": "<value>"` (a property report, format `XP2P<base64>%<sdk version>`), store the latest value atomically (temp file, then rename). Live 06/12: the robot reports once per hub session and not again while the session stays open; video still played 5.8 h after the report, so the address does not expire on that time scale.
 - Parse JSON properly; the reference scripts use `sed`. Keep the PSK on tmpfs or in an encrypted credential, never on disk in clear [observed].
 
 ### 5.5 STUN / agent server, UDP 20002 [observed]
@@ -137,21 +137,19 @@ Responder (subscribes on loopback):
 - Self-check: `stun_local.py test` asserts a 56-byte reply and the forward rewrite [observed].
 
 ### 5.6 xp2p client and FLV server
-- External dependency: Tencent's app-side xp2p library, `tencentyun/iot-p2p-build` v2.4.72 `xp2p_linux.zip` (Linux x86_64; built with GCC 13 LTO, needs glibc 2.38 or newer). Licence "Tencent Binary License", not redistributable. The user downloads it; the product ships only our wrapper source and a build recipe that expects the user's copy [unverified].
-- Our wrapper `rt_pull <xp2p_info> <stun_ip>` (ours, reusable) [observed]:
-  1. Register callbacks.
-  2. `startService(<id>, <PK>, <DN>, <xp2p_info>, {ip=<stun_ip>, port=20002, UDP, cross=false})`, then `setDeviceXp2pInfo`.
-  3. Wait up to 15 s for the "detect ready" event; fail on a detect error.
-  4. `startAvRecvService(<id>, "action=live&channel=0&quality=standard", false)`.
-  5. Write every  callback buffer to stdout (FLV).
-  6. Stop when stdout closes, on SIGTERM, on a disconnect or stream-end event, or after 15 s without data.
-  The `<PK>` and `<DN>` are hard-coded in our file today. Parametrise them before reuse.
+Our client, `python -m mova_local.hub.xnet` [observed; runs against the robot since 2026-12-05]:
+- `pull <xp2p_info> <agent_ip[:port]> [<PK> <DN>]`: FLV on stdout, logs on stderr; stops when stdout closes, on SIGTERM/SIGINT, when the robot ends the stream or after 15 s without data. `talk <xp2p_info> <agent_ip[:port]> <file.flv|-> [<PK> <DN>]`: sends each FLV audio tag (paced by its timestamp for a file, as read for `-`), prints `sent=N fails=M`, exits 1 if any failed. `<PK> <DN>` default to `$XNET_PRODUCT_ID` / `$XNET_DEVICE_NAME`.
+- `xp2p_info` = `XP2P` + base64(byte-pair-swapped AES-128-CTR(peer name)) + `%` + SDK version; key and initial counter are the two halves of hex(HMAC-MD5(key=`<DN>`, msg=`<PK>`)). The peer name is base62 of 12 bytes: the robot's agent address and its own address (u16 port + IPv4 each). It is also the HTTP host `<peer>.xnet`.
+- Handshake (`06 fc` datagrams, TLVs; layout in `hub/xnet/wire.py`): STUN to the agent, then offers 0431 (via the agent, aimed at the robot's agent), 0405 (direct) and 04ff (via the agent, aimed at the robot). The robot answers 0432/0404 through the agent; the client sends 0401 direct, the robot answers 0405/0402, the client confirms with 0403 through the agent.
+- Transport (xntp): data 0501 (37-byte header: packet id, content id, confirm, round, timestamps, RTT, flags), ACK 0502 (echoed timestamp, delay, receive rate, loss rate, then a run-length map of received/missing packet ids), close 0504. The receiver holds back the newest three packets while they are recent and answers on its RTT timer, on each new sender round and on each new loss event; a sender resends missing content under a new packet id. Ordered bytes carry frames `u32 stream, u32 len, u8 type` (1 body, 2 head, 3 end): stream 3 is a keepalive `POST /ipc.p2p.com/keepalive`, stream 5 the request (`GET /ipc.p2p.com/ipc.flv?action=live&channel=0&quality=standard&_crypto=off...` or chunked `POST /ipc.p2p.com/voice?channel=0&_crypto=off...`), `_sig` = md5 hex of `<PK>/<DN>`. Responses are chunked HTTP/1.1.
+- Against the robot (2026-12-05): live FLV 864x480 within about 5 s, and talk sent=33 fails=0. Offline: fed a recorded robot session, the receiver delivers the same FLV as the recording and sends 722 of the SDK client's 750 ACKs unchanged (the others flip on tens of microseconds of timer latency). In containers with no network, Tencent's own client and a fake robot built on this code exchanged byte-identical audio (its sender, our receiver) and FLV (our sender, its receiver) with 5-20 % of packets dropped; some of its runs stalled at start-up, before any request, which is not explained yet.
+
 - FLV server (ours) [observed]:
   - `GET /live.flv`:
     - return 503 if no `_sys_xp2p_info` is stored yet;
-    - otherwise start `rt_pull` and wait for the first chunk: 502 if none;
+    - otherwise start the puller (our client) and wait for the first chunk: 502 if none;
     - then `200 video/x-flv`, `Cache-Control: no-cache`, streamed until either side closes;
-    - terminate `rt_pull`, kill it after 5 s.
+    - terminate the puller, kill it after 5 s.
   - `GET /status`: `{"xp2p_info": bool, "age_s": <seconds since last report or null>}`.
   - A source-IP allowlist is hard-coded today. Make it configurable.
 - Supervisor (ours, plus a systemd unit with an encrypted PSK credential): starts all four processes and exits non-zero if any one exits, so the service manager restarts the set [observed].

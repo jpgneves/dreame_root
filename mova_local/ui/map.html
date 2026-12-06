@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mova-local map</title>
+<link rel="stylesheet" href="map.css">
+<script src="map.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Map</h1>
+  <p id="status" role="status" aria-live="polite">Loading the map...</p>
+  <button type="button" id="reload">Reload</button>
+</header>
+
+<main>
+<section aria-labelledby="h-view">
+  <h2 id="h-view">Saved map</h2>
+  <p id="map-note" class="note"></p>
+  <div id="stage">
+    <img id="map-img" alt="Image of the selected saved map" hidden>
+    <svg id="overlay" role="img" aria-label="Rooms, zones, robot and dock drawn over the map"></svg>
+  </div>
+  <ul class="legend" aria-label="Legend">
+    <li><span class="swatch no-go" aria-hidden="true"></span>No-go zone: solid outline, label NG</li>
+    <li><span class="swatch no-mop" aria-hidden="true"></span>No-mop zone: dashed outline, label NM</li>
+    <li><span class="swatch wall" aria-hidden="true"></span>Virtual wall: thick line, label W</li>
+    <li><span class="swatch split" aria-hidden="true"></span>Split line (destructive edits): dotted line</li>
+    <li><span class="swatch sill" aria-hidden="true"></span>Threshold: line, label T (impassable: dashed, IT)</li>
+    <li><span class="swatch ramp" aria-hidden="true"></span>Ramp: dotted outline, label R</li>
+    <li><span class="swatch curtain" aria-hidden="true"></span>Curtain: wavy dashed line, label C</li>
+    <li><span class="swatch low" aria-hidden="true"></span>Low-lying area: double outline, label L</li>
+    <li><span class="swatch carpet" aria-hidden="true"></span>Carpet: hatched outline, label K</li>
+    <li><span class="swatch furniture" aria-hidden="true"></span>Furniture: grey box with its name</li>
+    <li>Cruise points: small squares labelled P1, P2...</li>
+    <li>Robot and dock: circles labelled Robot and Dock</li>
+  </ul>
+</section>
+
+<section aria-labelledby="h-zones">
+  <h2 id="h-zones">Zones</h2>
+  <p class="note">Pick a shape, then drag on the map, or type the corners in millimetres. Changes stay on this page
+    until you send them. Each send replaces the whole list of that kind on the robot and can be undone below.
+    Send one group at a time, then wait for the robot to upload the map again (up to two minutes).</p>
+  <div class="row">
+    <label for="draw-mode">Shape to draw</label>
+    <select id="draw-mode">
+      <option value="">Nothing (look only)</option>
+      <option value="no_go">No-go rectangle</option>
+      <option value="no_mop">No-mop rectangle</option>
+      <option value="walls">Virtual wall (line)</option>
+      <option value="passable">Threshold (line)</option>
+      <option value="impassable">Impassable threshold (line)</option>
+      <option value="ramps">Ramp rectangle</option>
+      <option value="curtains">Curtain (line)</option>
+      <option value="low_lying">Low-lying area rectangle</option>
+      <option value="carpet_rect">Carpet rectangle</option>
+      <option value="carpet_ellipse">Carpet ellipse</option>
+      <option value="furniture">Furniture (click to place, drag to move)</option>
+      <option value="cruise">Cruise point (click)</option>
+      <option value="split">Split line (destructive edits)</option>
+    </select>
+  </div>
+  <div class="row">
+    <label for="shape-x0">x0</label><input id="shape-x0" type="number" step="1">
+    <label for="shape-y0">y0</label><input id="shape-y0" type="number" step="1">
+    <label for="shape-x1">x1</label><input id="shape-x1" type="number" step="1">
+    <label for="shape-y1">y1</label><input id="shape-y1" type="number" step="1">
+    <button type="button" id="shape-add">Add this shape</button>
+  </div>
+  <h3>No-go, no-mop and virtual walls</h3>
+  <ul id="zone-list" aria-label="Zones on the map"></ul>
+  <div class="row">
+    <button type="button" id="zones-send">Send zone changes</button>
+    <button type="button" id="zones-discard">Discard all changes on this page</button>
+  </div>
+  <h3>Thresholds and ramps</h3>
+  <ul id="threshold-list" aria-label="Thresholds and ramps on the map"></ul>
+  <button type="button" id="thresholds-send">Send threshold and ramp changes</button>
+  <h3>Curtains</h3>
+  <ul id="curtain-list" aria-label="Curtains on the map"></ul>
+  <button type="button" id="curtains-send">Send curtain changes</button>
+  <h3>Low-lying areas</h3>
+  <p class="note">Areas the robot found itself are not listed here and are kept as they are.</p>
+  <ul id="low-list" aria-label="Low-lying areas on the map"></ul>
+  <button type="button" id="low-send">Send low-lying area changes</button>
+</section>
+
+<section aria-labelledby="h-carpets">
+  <h2 id="h-carpets">Carpets</h2>
+  <p class="note">Draw with the shape "Carpet rectangle" or "Carpet ellipse". The settings below apply to the next
+    carpet you draw. Only carpets added by hand can be removed here.</p>
+  <div class="row">
+    <label for="carpet-type">Carpet type</label>
+    <select id="carpet-type">
+      <option value="6">Short pile</option>
+      <option value="5">Long pile</option>
+      <option value="7">Other</option>
+    </select>
+    <label for="carpet-tlen">Tassel length</label>
+    <select id="carpet-tlen">
+      <option value="0">No tassels</option>
+      <option value="2">Short tassels</option>
+      <option value="5">Long tassels</option>
+    </select>
+  </div>
+  <div class="row" role="group" aria-label="Sides with tassels">
+    <input id="carpet-t0" type="checkbox"><label for="carpet-t0">Tassels side 1</label>
+    <input id="carpet-t1" type="checkbox"><label for="carpet-t1">Tassels side 2</label>
+    <input id="carpet-t2" type="checkbox"><label for="carpet-t2">Tassels side 3</label>
+    <input id="carpet-t3" type="checkbox"><label for="carpet-t3">Tassels side 4</label>
+  </div>
+  <ul id="carpet-list" aria-label="Carpets added by hand"></ul>
+  <button type="button" id="carpets-send">Send carpet changes</button>
+  <h3>Cleaning on each carpet</h3>
+  <p id="cleanset-note" class="note"></p>
+  <ul id="cleanset-list" aria-label="Cleaning settings per carpet"></ul>
+</section>
+
+<section id="sec-furniture" aria-labelledby="h-furniture" hidden>
+  <h2 id="h-furniture">Furniture</h2>
+  <p class="note">Pick a type, choose the shape "Furniture", then click on the map to place it. Drag an item to move
+    it. At most 30 items. Changes stay on this page until you send them.</p>
+  <div class="row">
+    <label for="furn-type">Type to place</label>
+    <select id="furn-type"></select>
+  </div>
+  <ul id="furn-list" aria-label="Furniture on the map"></ul>
+  <div class="row">
+    <button type="button" id="furn-send">Send furniture changes</button>
+    <button type="button" id="furn-discard">Discard furniture changes</button>
+  </div>
+</section>
+
+<section aria-labelledby="h-rooms">
+  <h2 id="h-rooms">Rooms</h2>
+  <p id="rooms-note" class="note"></p>
+  <div class="scroll">
+    <table id="rooms-table">
+      <caption>Rooms of the selected map</caption>
+      <thead><tr><th scope="col">Room</th><th scope="col">Name</th><th scope="col">Type</th>
+        <th scope="col">Shown</th><th scope="col">Order</th><th scope="col">Cleaning</th><th scope="col">Floor</th></tr>
+      </thead>
+      <tbody id="rooms-body"></tbody>
+    </table>
+  </div>
+  <div class="row">
+    <button type="button" id="floors-send">Save every changed floor in one edit</button>
+  </div>
+</section>
+
+<section aria-labelledby="h-maps">
+  <h2 id="h-maps">Maps</h2>
+  <div class="row">
+    <label for="map-select">Saved maps</label>
+    <select id="map-select"></select>
+    <button type="button" id="map-select-btn">Use this map</button>
+  </div>
+  <div class="row">
+    <label for="map-name">New name for the selected map</label>
+    <input id="map-name" type="text" maxlength="40">
+    <button type="button" id="map-rename-btn">Rename map</button>
+  </div>
+  <div class="row">
+    <label for="map-rotation">Rotation</label>
+    <select id="map-rotation">
+      <option value="0">0 degrees</option>
+      <option value="90">90 degrees</option>
+      <option value="180">180 degrees</option>
+      <option value="270">270 degrees</option>
+    </select>
+    <button type="button" id="map-rotate-btn">Rotate map</button>
+  </div>
+</section>
+
+<section aria-labelledby="h-shortcuts">
+  <h2 id="h-shortcuts">Shortcuts</h2>
+  <p id="sc-note" class="note"></p>
+  <button type="button" id="sc-reload">Read shortcuts again</button>
+  <ul id="sc-list" aria-label="Shortcuts"></ul>
+  <p class="note">Run starts a shortcut now: the robot leaves the dock. From Home Assistant, the action
+    vacuum.send_command with the command start_shortcut and its id does the same.</p>
+  <h3>Rooms for a new shortcut, or to replace a shortcut's rooms</h3>
+  <div class="scroll">
+    <table>
+      <caption>Tick the rooms, in cleaning order of their ids</caption>
+      <thead><tr><th scope="col">Room</th><th scope="col">Use</th><th scope="col">Suction</th>
+        <th scope="col">Water</th><th scope="col">Passes</th><th scope="col">Cleaning</th></tr></thead>
+      <tbody id="sc-rooms-body"></tbody>
+    </table>
+  </div>
+  <div class="row">
+    <label for="sc-name">Name of the new shortcut</label>
+    <input id="sc-name" type="text" maxlength="32">
+    <button type="button" id="sc-create">Create shortcut</button>
+  </div>
+  <h3>Delete a shortcut</h3>
+  <p class="warn">This cannot be undone. Its rooms are saved in the add-on's journal first.</p>
+  <div class="row">
+    <label for="sc-delete-id">Shortcut</label><select id="sc-delete-id"></select>
+    <input id="sc-delete-ignore" type="checkbox">
+    <label for="sc-delete-ignore">Delete it even if a schedule runs it</label>
+  </div>
+  <div class="row">
+    <label for="sc-delete-confirm">Type the shortcut's name</label>
+    <input id="sc-delete-confirm" type="text" autocomplete="off" spellcheck="false">
+    <span id="sc-delete-hint" class="hint"></span>
+    <button type="button" id="sc-delete">Delete shortcut</button>
+  </div>
+</section>
+
+<section aria-labelledby="h-cruise">
+  <h2 id="h-cruise">Cruise schedules</h2>
+  <p id="cruise-note" class="note"></p>
+  <button type="button" id="cruise-reload">Read cruise schedules again</button>
+  <ul id="cruise-list" aria-label="Cruise schedules"></ul>
+  <h3>New cruise schedule</h3>
+  <p class="note">Choose the shape "Cruise point" and click on the map for each point, in order (1 to 20).</p>
+  <ol id="cruise-points" aria-label="Points of the new cruise schedule"></ol>
+  <div class="row">
+    <label for="cruise-time">Time</label><input id="cruise-time" type="time">
+    <input id="cruise-enabled" type="checkbox"><label for="cruise-enabled">Enabled</label>
+  </div>
+  <div class="row" role="group" aria-label="Days (none: once)">
+    <input id="cruise-d0" type="checkbox"><label for="cruise-d0">Sun</label>
+    <input id="cruise-d1" type="checkbox"><label for="cruise-d1">Mon</label>
+    <input id="cruise-d2" type="checkbox"><label for="cruise-d2">Tue</label>
+    <input id="cruise-d3" type="checkbox"><label for="cruise-d3">Wed</label>
+    <input id="cruise-d4" type="checkbox"><label for="cruise-d4">Thu</label>
+    <input id="cruise-d5" type="checkbox"><label for="cruise-d5">Fri</label>
+    <input id="cruise-d6" type="checkbox"><label for="cruise-d6">Sat</label>
+  </div>
+  <div class="row">
+    <button type="button" id="cruise-create">Create cruise schedule</button>
+    <button type="button" id="cruise-clear">Clear the points</button>
+  </div>
+</section>
+
+<section aria-labelledby="h-dnd">
+  <h2 id="h-dnd">Do not disturb periods</h2>
+  <p id="dnd-note" class="note"></p>
+  <button type="button" id="dnd-reload">Read periods again</button>
+  <ul id="dnd-list" aria-label="Do not disturb periods"></ul>
+  <div class="row">
+    <label for="dnd-start">Start</label><input id="dnd-start" type="time">
+    <label for="dnd-end">End</label><input id="dnd-end" type="time">
+    <button type="button" id="dnd-add">Add period</button>
+  </div>
+</section>
+
+<section aria-labelledby="h-edits">
+  <h2 id="h-edits">Edits</h2>
+  <p class="note">Only the newest edit that is not undone can be undone. After an edit, wait until the robot
+    uploads the map again (up to two minutes) before the next one.</p>
+  <button type="button" id="undo">Undo the newest edit</button>
+  <ol id="edit-list" aria-label="Map edits, newest first"></ol>
+</section>
+
+<section aria-labelledby="h-vault">
+  <h2 id="h-vault">Map backups</h2>
+  <p class="note">A backup asks the robot to save the selected map and waits up to a minute for the copy.</p>
+  <button type="button" id="backup">Back up the map now</button>
+  <ul id="vault-list" aria-label="Backups, newest first"></ul>
+</section>
+
+<section aria-labelledby="h-x">
+  <h2 id="h-x">Destructive edits</h2>
+  <h3>Multi-floor maps</h3>
+  <p class="note">Needed before mapping again or deleting a map. It can be turned off only while the robot holds
+    exactly one saved map.</p>
+  <div class="row">
+    <span id="mf-state">State not read yet.</span>
+    <button type="button" id="mf-read">Read state</button>
+    <button type="button" id="mf-on">Turn multi-floor on</button>
+    <button type="button" id="mf-off">Turn multi-floor off</button>
+  </div>
+  <p id="x-state" class="warn">Off: turn on the map_destructive option to use these. A backup of the map
+    is taken before each one, and a vault archive can be restored.</p>
+  <fieldset id="x-panel" disabled>
+    <legend>These cannot be undone. Each one needs the exact name typed in.</legend>
+
+    <h3>Merge rooms (2 to 20)</h3>
+    <div class="row">
+      <label for="x-merge-a">First room (its name is the one to type)</label><select id="x-merge-a"></select>
+    </div>
+    <div id="x-merge-rooms" class="row" role="group" aria-label="Rooms to merge into the first room"></div>
+    <div class="row">
+      <input id="x-merge-nobackup" type="checkbox"><label for="x-merge-nobackup">Go on if the backup fails</label>
+    </div>
+    <div class="row">
+      <label for="x-merge-confirm">Type the first room's name</label>
+      <input id="x-merge-confirm" type="text" autocomplete="off" spellcheck="false">
+      <span id="x-merge-hint" class="hint"></span>
+      <button type="button" id="x-merge">Merge rooms</button>
+    </div>
+
+    <h3>Split a room</h3>
+    <div class="row">
+      <label for="x-split-room">Room</label><select id="x-split-room"></select>
+      <span id="x-split-line" class="hint">Draw the line with the shape "Split line".</span>
+    </div>
+    <div class="row">
+      <input id="x-split-nobackup" type="checkbox"><label for="x-split-nobackup">Go on if the backup fails</label>
+    </div>
+    <div class="row">
+      <label for="x-split-confirm">Type the room's name</label>
+      <input id="x-split-confirm" type="text" autocomplete="off" spellcheck="false">
+      <span id="x-split-hint" class="hint"></span>
+      <button type="button" id="x-split">Split room</button>
+    </div>
+
+    <h3>Delete the selected map</h3>
+    <div class="row">
+      <label for="x-delete-confirm">Type the map's name</label>
+      <input id="x-delete-confirm" type="text" autocomplete="off" spellcheck="false">
+      <span id="x-delete-hint" class="hint"></span>
+      <button type="button" id="x-delete">Delete map</button>
+    </div>
+
+    <h3>Temporary map</h3>
+    <div class="row">
+      <label for="x-temp-action">Action</label>
+      <select id="x-temp-action">
+        <option value="save">Save it as a new map</option>
+        <option value="discard">Discard it</option>
+        <option value="replace">Replace the selected map with it</option>
+      </select>
+    </div>
+    <div class="row">
+      <label for="x-temp-confirm">Type the name</label>
+      <input id="x-temp-confirm" type="text" autocomplete="off" spellcheck="false">
+      <span id="x-temp-hint" class="hint"></span>
+      <button type="button" id="x-temp">Apply</button>
+    </div>
+
+    <h3>Restore a backup</h3>
+    <div class="row">
+      <label for="x-restore-name">Backup</label><select id="x-restore-name"></select>
+    </div>
+    <div class="row">
+      <label for="x-restore-confirm">Type the map's name</label>
+      <input id="x-restore-confirm" type="text" autocomplete="off" spellcheck="false">
+      <span id="x-restore-hint" class="hint"></span>
+      <button type="button" id="x-restore">Restore</button>
+    </div>
+
+    <h3>Map the home again</h3>
+    <div class="row">
+      <label for="x-mapping-mode">Mode</label>
+      <select id="x-mapping-mode">
+        <option value="fast">Fast mapping</option>
+        <option value="clean">Mapping while cleaning</option>
+      </select>
+    </div>
+    <div class="row">
+      <label for="x-mapping-confirm">Type the selected map's name</label>
+      <input id="x-mapping-confirm" type="text" autocomplete="off" spellcheck="false">
+      <span id="x-mapping-hint" class="hint"></span>
+      <button type="button" id="x-mapping">Start mapping</button>
+    </div>
+  </fieldset>
+</section>
+</main>
+</body>
+</html>

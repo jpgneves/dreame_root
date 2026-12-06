@@ -34,6 +34,13 @@ async def answered(app, c, body, result, target="/api/command"):
     return (*await task, cmd)
 
 
+@pytest.fixture(autouse=True)
+def loopback_as_ingress(monkeypatch):
+    """The debug endpoint is ingress-only (PHASE2 C3); the test client can only come from loopback, so it stands in
+    for the ingress proxy here. test_web.py checks that real loopback is refused."""
+    monkeypatch.setattr(web, "INGRESS_PEERS", {"172.30.32.2", "127.0.0.1"})
+
+
 @pytest.fixture
 def checks(monkeypatch):
     """Every guard.check call, with its origin: proof the endpoint cannot reach the robot around the guard."""
@@ -47,7 +54,16 @@ def checks(monkeypatch):
     return seen
 
 
+def stored_backup(tmp_path):
+    """The debug licence push needs a stored backup (guard, audit 05/12)."""
+    d = tmp_path / "secrets"
+    d.mkdir(exist_ok=True)
+    (d / "licence_backup.json").write_text(json.dumps({"vendor": "ali", "licence": "placeholder"}))
+
+
 def test_every_allowed_method_goes_through_the_guard(tls_files, tmp_path, checks):
+    stored_backup(tmp_path)
+
     async def go():
         async with app_ctx(tls_files, tmp_path) as (app, c, aport, _):
             status, body, cmd = await answered(app, c, {"action": {"siid": 7, "aiid": 1, "in": []}}, {"code": 0, "out": []})
@@ -144,6 +160,7 @@ def test_non_zero_robot_code_is_a_failure(tls_files, tmp_path):
 
 def test_no_reply_and_offline_are_failures(tls_files, tmp_path, monkeypatch):
     monkeypatch.setattr(web, "COMMAND_TIMEOUT", 0.1)
+    stored_backup(tmp_path)
 
     async def go():
         async with app_ctx(tls_files, tmp_path) as (app, c, aport, _):
@@ -188,7 +205,11 @@ def test_web_module_cannot_publish_by_itself():
     src = inspect.getsource(web)
     assert "send_to_robot" not in src and "Broker" not in src and "INTERNAL" not in src and "RELAY" not in src
     assert inspect.signature(web.serve).parameters.keys() == {"host", "port", "state", "command", "camera", "extras",
-                                                                  "say"}
+                                                                  "say", "saved_map_file", "ctx", "device_ip"}
+    # provider routes get the opaque ctx; web.py itself never builds one (no robot.call, no origin here)
+    assert "Context(" not in src and "robot.call(" not in src and ".call(" not in src
+    # /debug/mapprobe gets a file path getter only and hands the path to the read-only probe
+    assert src.count("saved_map_file()") == 1 and src.count("mapprobe.probe") == 1
     # the camera gets only the HTTP method and the name under /api/live/, never params for the robot
     assert src.count("camera.") == 1 and "camera.handle(req.method, path[len(LIVE):])" in src
     # extras get only the name under /api/extras/ and the gated JSON object (EXTRAS §2.1)
@@ -215,12 +236,12 @@ def test_command_needs_json_content_type(tls_files, tmp_path, checks):
 def test_command_refuses_other_peers(tls_files, tmp_path, checks, monkeypatch):
     async def go():
         async with app_ctx(tls_files, tmp_path) as (app, c, aport, _):
-            monkeypatch.setattr(web, "COMMAND_PEERS", {"172.30.32.2"})  # loopback no longer allowed
+            monkeypatch.setattr(web, "INGRESS_PEERS", {"172.30.32.2"})  # the real value: loopback is not ingress
             status, resp = await debug(app, {"action": {"siid": 7, "aiid": 1}})
             assert status == 403 and "ingress" in resp["error"]
             await c.nothing()
             assert not checks
-            monkeypatch.setattr(web, "COMMAND_PEERS", {"127.0.0.1"})
+            monkeypatch.setattr(web, "INGRESS_PEERS", {"127.0.0.1"})
             status, _, _ = await answered(app, c, {"action": {"siid": 7, "aiid": 1}}, {"code": 0})
             assert status == 200
     run(go())

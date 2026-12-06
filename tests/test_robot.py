@@ -18,6 +18,7 @@ PAIR = f"/pair/{DID}/{UID}/{MODEL}/"
 QUERY = f"/query/{DID}/{UID}/{MODEL}/eu/"
 NOW = 1_800_000_000.5
 CFG = Config(advertise_host="192.0.2.10", tls_cert_file="unused", tls_key_file="unused")
+CFG_ALL = Config(advertise_host="192.0.2.10", tls_cert_file="unused", tls_key_file="unused", discovery_set="all")
 
 
 def run(coro):
@@ -270,7 +271,7 @@ def test_core_poll_after_connect_and_dev_start(tls_files, tmp_path):
 
     async def go():
         b = Broker(DID)
-        robot = Robot(b, Guard(Store(tmp_path)), CFG, clock=lambda: NOW, poll_delay=0.3)
+        robot = Robot(b, Guard(Store(tmp_path)), CFG_ALL, clock=lambda: NOW, poll_delay=0.3)
         async with running(tls_files, broker=b) as (_, port):
             c = await Client.open(port, ROBOT)
             await c.subscribe(CTRL, RESULT)
@@ -290,9 +291,90 @@ def test_core_poll_after_connect_and_dev_start(tls_files, tmp_path):
             assert robot.state()["properties"]["3.1"] == 77
             assert all(k in robot.cache for k in EXTRA)
             assert not {f"{s}.{p}" for s, p in EXTRA} & set(robot.state()["properties"])  # not on /api/state
+            await answer_entity(c)  # ENTITIES §4.1: the entity block, right after the extras
             await c.publish(PAIR, dumps({"id": 9, "data": {"method": "dev_start", "params": {}}}))
             assert (await c.recv()).topic == RESULT
             assert (await ctrl(c))["params"][0]["siid"] == CORE[0][0]  # read again after dev_start
+    run(go())
+
+
+async def answer_entity(c, values=None):
+    """Answer the ENTITY read: blocks of 12, in order, nothing else in between."""
+    from mova_local.robot import ENTITY
+    seen = []
+    while len(seen) < len(ENTITY):
+        cmd = await ctrl(c)
+        assert cmd["method"] == "get_properties" and len(cmd["params"]) <= 12
+        seen += [(p["siid"], p["piid"]) for p in cmd["params"]]
+        await reply(c, cmd["id"], items_for(cmd, values or {}))
+    assert seen == list(ENTITY)
+
+
+def test_entity_block_lists_what_the_entities_read():
+    from mova_local.robot import CORE, ENTITY, EXTRA
+    assert len(ENTITY) == len(set(ENTITY)) and not set(ENTITY) & (set(CORE) | set(EXTRA))
+    assert {(4, 1), (4, 6), (4, 17), (4, 18), (4, 26), (4, 40), (4, 41), (4, 45), (4, 50), (4, 52), (4, 53), (4, 58),
+            (4, 64), (15, 3), (15, 5), (27, 1), (27, 2), (27, 3), (27, 4), (27, 5), (27, 15), (28, 1), (28, 46),
+            (28, 47), (30, 1), (30, 2)} == set(ENTITY)
+    assert not any(s == 99 for s, _ in ENTITY)
+
+
+def test_safety_poll_one_at_a_time(tls_files, tmp_path, monkeypatch):
+    from mova_local import robot as r
+
+    async def go():
+        b = Broker(DID)
+        robot = Robot(b, Guard(Store(tmp_path)), CFG_ALL, clock=lambda: NOW, poll_delay=0)
+        monkeypatch.setattr(r, "SAFETY_IDLE", 0.6)  # docked, no task
+        monkeypatch.setattr(r, "SAFETY_BUSY", 0.05)
+        async with running(tls_files, broker=b) as (_, port):
+            c = await Client.open(port, ROBOT)
+            await c.subscribe(CTRL, RESULT)
+            docked = {(3, 2): 1, (4, 7): 0, (4, 1): 6}
+            for block in (r.CORE, r.EXTRA, r.ENTITY):
+                seen = []
+                while len(seen) < len(block):
+                    cmd = await ctrl(c)
+                    seen += [(p["siid"], p["piid"]) for p in cmd["params"]]
+                    await reply(c, cmd["id"], items_for(cmd, docked))
+                assert seen == list(block)
+            # a dev_start while nothing is in flight: one full read again, not two
+            await c.publish(PAIR, dumps({"id": 9, "data": {"method": "dev_start", "params": {}}}))
+            assert (await c.recv()).topic == RESULT
+            first = await ctrl(c)
+            assert first["params"][0]["siid"] == r.CORE[0][0]
+            # while that read is in flight (no reply yet), neither a dev_start nor the timer starts another one
+            await c.publish(PAIR, dumps({"id": 10, "data": {"method": "dev_start", "params": {}}}))
+            assert (await c.recv()).topic == RESULT
+            await c.nothing(0.5)
+            await reply(c, first["id"], items_for(first, docked))
+            # the dev_start that came in flight is honoured afterwards: a full read (CORE, EXTRA, ENTITY) runs on
+            for block in (r.CORE[12:], r.EXTRA, r.ENTITY):
+                seen = []
+                while len(seen) < len(block):
+                    cmd = await ctrl(c)
+                    seen += [(p["siid"], p["piid"]) for p in cmd["params"]]
+                    await reply(c, cmd["id"], items_for(cmd, docked))
+                assert seen == list(block)
+            for block in (r.CORE, r.EXTRA, r.ENTITY):  # the requested second full read
+                seen = []
+                while len(seen) < len(block):
+                    cmd = await ctrl(c)
+                    seen += [(p["siid"], p["piid"]) for p in cmd["params"]]
+                    await reply(c, cmd["id"], items_for(cmd, docked))
+            # docked and idle: the safety poll reads CORE + ENTITY after SAFETY_IDLE
+            t0 = asyncio.get_running_loop().time()
+            seen = []
+            while len(seen) < len(r.CORE) + len(r.ENTITY):
+                cmd = await ctrl(c)
+                seen += [(p["siid"], p["piid"]) for p in cmd["params"]]
+                await reply(c, cmd["id"], items_for(cmd, {**docked, (4, 7): 1}))  # a task opens
+            assert seen == list(r.CORE) + list(r.ENTITY)
+            assert asyncio.get_running_loop().time() - t0 >= 0.5
+            t0 = asyncio.get_running_loop().time()
+            await ctrl(c)  # task open: the next one comes after SAFETY_BUSY
+            assert asyncio.get_running_loop().time() - t0 < 0.45
+            c.close()
     run(go())
 
 

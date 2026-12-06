@@ -1,22 +1,29 @@
-"""FLV server (VIDEO §5.6): GET /live.flv runs the user's rt_pull and streams its stdout; GET /status.
+"""Hub HTTP (VIDEO §5.6): GET /live.flv runs a puller and streams its stdout; GET /status; POST /talk and
+POST /talk_live go to hub/talk.py when given.
 
-rt_pull contract (ours): rt_pull <xp2p_info> <stun_ip> <PK> <DN>, FLV on stdout, stops on SIGTERM.
-It is started with an argument list, never a shell (R5), with the library folder as its library path.
-inferred: PK and DN as arguments 3 and 4 (VIDEO §5.6 only says to parametrise them); the library folder as
-LD_LIBRARY_PATH; the source-IP allowlist covers /status as well as /live.flv.
+Puller contract: <puller> <xp2p_info> <agent ip:port> <PK> <DN>, FLV on stdout, stops on SIGTERM. The puller is
+our own client (`python -m mova_local.hub.xnet pull`). Always an argument list, never a shell (R5).
+inferred: the source-IP allowlist covers /status as well as /live.flv.
 """
 import asyncio
 import logging
 import os
+import sys
 
 from .. import httpd
 from ..broker import _peer_ip
 
 log = logging.getLogger(__name__)
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # holds mova_local/
 
-FIRST_CHUNK = 18.0  # inferred: rt_pull gives up after 15 s; answer before the add-on's 20 s read timeout
-READ_TIMEOUT = 20.0  # inferred: rt_pull stops itself after 15 s without data
+FIRST_CHUNK = 18.0  # inferred: the puller gives up after 15 s; answer before the add-on's 20 s read timeout
+READ_TIMEOUT = 20.0  # inferred: the puller stops itself after 15 s without data
 KILL_AFTER = 5.0  # §5.6: terminate, kill after 5 s
+
+
+def puller(cfg, info, agent_port):
+    return [sys.executable, "-m", "mova_local.hub.xnet", "pull", info, f"{cfg.stun_ips[0]}:{agent_port}",
+            cfg.product_key, cfg.device_name]
 
 
 async def end(proc):
@@ -30,13 +37,18 @@ async def end(proc):
 
 
 class Flv:
-    def __init__(self, cfg, broker):
-        self.cfg, self.broker = cfg, broker
+    def __init__(self, cfg, broker, agent_port=None, talk=None):
+        self.cfg, self.broker, self.talk = cfg, broker, talk
+        self.agent_port = agent_port or cfg.stun_port
         self.allow = {_peer_ip(ip) for ip in cfg.flv_allow}
 
     async def handle(self, req):
         if _peer_ip(req.peer or "") not in self.allow:
             return 403, {"error": "forbidden"}, {}
+        if req.path in ("/talk", "/talk_live") and self.talk is not None:
+            if req.method != "POST":
+                return 405, {"error": "method not allowed"}, {"Allow": "POST"}
+            return await self.talk.handle(req)
         if req.method != "GET":
             return 405, {"error": "method not allowed"}, {"Allow": "GET"}
         if req.path == "/status":
@@ -51,19 +63,17 @@ class Flv:
         info = self.broker.xp2p_info
         if info is None:
             return 503, {"error": "no xp2p info from the robot yet"}, {}
-        cfg = self.cfg
-        env = {"PATH": os.defpath, "LD_LIBRARY_PATH": os.path.dirname(os.path.abspath(cfg.xp2p_lib))}
-        proc = await asyncio.create_subprocess_exec(cfg.rt_pull, info, cfg.stun_ips[0], cfg.product_key,
-                                                    cfg.device_name, stdin=asyncio.subprocess.DEVNULL,
-                                                    stdout=asyncio.subprocess.PIPE, env=env)
+        proc = await asyncio.create_subprocess_exec(*puller(self.cfg, info, self.agent_port),
+                                                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                                                    env={"PATH": os.defpath, "PYTHONPATH": ROOT})
         try:
             first = await asyncio.wait_for(proc.stdout.read(httpd.CHUNK), FIRST_CHUNK)
         except TimeoutError:
             first = b""
         if not first:
             await end(proc)
-            log.warning("rt_pull gave no data (exit %s)", proc.returncode)
-            return 502, {"error": "no video from rt_pull"}, {}
+            log.warning("the puller gave no data (exit %s)", proc.returncode)
+            return 502, {"error": "no video from the robot"}, {}
 
         async def read():
             try:

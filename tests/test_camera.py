@@ -395,3 +395,139 @@ def test_monitor_start_timeout_still_sends_end(tmp_path):
             await cam.open_viewer()
         assert [v["operation"] for v in monitor(robot)] == ["start"] and cam.viewers == 0 and cam._rt is None
     run(go())
+
+
+# ---- PLAN3 B1: the 1102 reply's {code, fail} and the PIN latch ----------------------------------------------------
+
+class StubRobot:
+    """Answers each 10001 action from a list of replies (the last one repeats); records what was sent."""
+
+    def __init__(self, *answers):
+        self.answers, self.sent = list(answers), []
+
+    async def call(self, method, params, timeout=None):
+        self.sent.append(params)
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+
+def verify_reply(code, fail=0):
+    return {"code": 0, "out": [{"piid": 1102, "value": json.dumps({"code": code, "fail": fail})}]}
+
+
+def stub_camera(tmp_path, *answers, pin=PIN):
+    from mova_local.store import Store
+    return camera.Camera(StubRobot(*answers), Store(tmp_path), pin)
+
+
+def verifies(cam):
+    return [p for p in cam.robot.sent if p["aiid"] == 4]
+
+
+@pytest.mark.parametrize("answer", [verify_reply(2), {"code": 2, "out": []}, {"code": 0}, {"code": 0, "out": [5]},
+                                    {"code": 0, "out": [{"piid": 1102, "value": "odd"}]}, verify_reply(7)])
+def test_unlock_ok_or_unknown_shape_keeps_going(tmp_path, answer):
+    cam = stub_camera(tmp_path, answer)
+    for _ in range(3):
+        run(cam.unlock("s"))
+    assert len(verifies(cam)) == 3 and cam.pin_state is None
+    assert not (tmp_path / camera.PIN_LATCH).exists()
+
+
+def test_unlock_returns_the_parsed_code(tmp_path):
+    assert run(stub_camera(tmp_path, verify_reply(2)).unlock("s")) == 2
+    assert run(stub_camera(tmp_path / "u", {"code": 0}).unlock("s")) is None
+
+
+@pytest.mark.parametrize("code, fail", [(1, 2), (3, 5)])
+def test_wrong_or_locked_pin_latches_and_stops_verifies(tmp_path, code, fail):
+    cam = stub_camera(tmp_path, verify_reply(code, fail), verify_reply(2))
+    with pytest.raises(camera.PinLocked):
+        run(cam.unlock("s"))
+    assert cam.pin_state == {"code": code, "fail": fail}
+    for _ in range(3):
+        with pytest.raises(camera.ClipFailed):  # PinLocked is a ClipFailed: every camera path already handles it
+            run(cam.unlock("s"))
+    assert len(verifies(cam)) == 1  # no try burned after the first wrong answer
+    raw = (tmp_path / camera.PIN_LATCH).read_text()
+    assert PIN not in raw and hashlib.sha256(PIN.encode()).hexdigest() not in raw  # never the PIN or its wire hash
+    # the latch outlives a restart
+    again = camera.Camera(StubRobot(verify_reply(2)), cam.store, PIN)
+    with pytest.raises(camera.PinLocked):
+        run(again.unlock("s"))
+    assert again.robot.sent == []
+
+
+def test_latch_cleared_by_hand(tmp_path):
+    cam = stub_camera(tmp_path, verify_reply(1, 1), verify_reply(2))
+    with pytest.raises(camera.PinLocked):
+        run(cam.unlock("s"))
+    cam.clear_pin_latch()
+    assert cam.pin_state is None
+    assert run(cam.unlock("s")) == 2 and len(verifies(cam)) == 2
+
+
+@pytest.mark.parametrize("code, fail", [(3, 5), (1, 4)])
+def test_hard_latch_outlives_a_pin_change(tmp_path, code, fail):
+    """S0 audit: code 3, or one try left: a changed PIN does not drop the latch; only the operator's clear does."""
+    cam = stub_camera(tmp_path, verify_reply(code, fail), verify_reply(2))
+    with pytest.raises(camera.PinLocked):
+        run(cam.unlock("s"))
+    cam.pin = "PIN-PLACEHOLDER-1357"
+    assert cam.pin_state == {"code": code, "fail": fail}
+    again = camera.Camera(cam.robot, cam.store, "PIN-PLACEHOLDER-1357")  # a restart with another PIN
+    with pytest.raises(camera.PinLocked):
+        run(again.unlock("s"))
+    assert len(verifies(cam)) == 1
+    again.reset_pin_latch()
+    assert run(again.unlock("s")) == 2
+
+
+def test_latch_cleared_when_the_pin_changes(tmp_path):
+    cam = stub_camera(tmp_path, verify_reply(1, 1), verify_reply(2))
+    with pytest.raises(camera.PinLocked):
+        run(cam.unlock("s"))
+    cam.pin = "PIN-PLACEHOLDER-1357"
+    assert cam.pin_state is None
+    assert run(cam.unlock("s")) == 2
+    assert not (tmp_path / camera.PIN_LATCH).exists()
+    assert verifies(cam)[-1]["in"][0]["value"] == json.dumps(
+        {"oldcode": hashlib.sha256(b"PIN-PLACEHOLDER-1357").hexdigest(), "lazymode": 0, "session": "s"},
+        separators=(",", ":"))
+
+
+def test_latched_viewer_open_is_refused_without_a_verify(tmp_path):
+    cam = stub_camera(tmp_path, verify_reply(1, 4))
+    with pytest.raises(camera.PinLocked):
+        run(cam.open_viewer())
+    assert cam.viewers == 0 and len(cam.robot.sent) == 1  # the verify only: no monitor start
+    with pytest.raises(camera.PinLocked):
+        run(cam.open_viewer())
+    assert len(cam.robot.sent) == 1
+
+
+def test_latched_clip_loop_stops_without_a_verify(tmp_path):
+    cam = stub_camera(tmp_path, verify_reply(1, 4))
+    cam.hit()
+    run(cam._loop())  # the first verify answers wrong: the loop ends, nothing recorded
+    run(cam._loop())
+    assert [p["aiid"] for p in cam.robot.sent] == [4] and "wrong" in cam.error
+
+
+def test_unknown_reply_shape_logged_without_values(tmp_path, caplog):
+    caplog.set_level("INFO", logger="mova_local.camera")
+    echo = {"oldcode": hashlib.sha256(PIN.encode()).hexdigest(), "session": "s"}
+    run(stub_camera(tmp_path, {"code": 0, "out": [{"piid": 1102, "value": json.dumps(echo)}]}).unlock("s"))
+    (line,) = [m for m in caplog.messages if "reply shape" in m]
+    assert "1102" in line and "oldcode" in line and echo["oldcode"] not in line
+
+
+def test_latch_holds_in_memory_when_the_file_cannot_be_written(tmp_path, monkeypatch):
+    cam = stub_camera(tmp_path, verify_reply(1, 1))
+
+    def broken(*a):
+        raise OSError("disk full")
+    monkeypatch.setattr(cam.store, "write_atomic", broken)
+    for _ in range(2):
+        with pytest.raises(camera.PinLocked):
+            run(cam.unlock("s"))
+    assert len(verifies(cam)) == 1 and cam.pin_state == {"code": 1, "fail": 1}

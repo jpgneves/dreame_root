@@ -85,3 +85,198 @@ def test_start_wires_broker_robot_and_state(tls_files, tmp_path):
         finally:
             await stop(app)
     run(go())
+
+
+# PHASE2 C3 / §E S0: default-deny peer filter with the classes ingress, ha, robot
+
+from conftest import http_request  # noqa: E402
+
+from mova_local.broker import RobotOffline  # noqa: E402
+from mova_local.commands import RateLimited  # noqa: E402
+from mova_local.guard import Denied  # noqa: E402
+
+
+@pytest.mark.parametrize("peer, classes", [
+    ("127.0.0.1", {"ha"}), ("::1", {"ha"}), ("::ffff:127.0.0.1", {"ha"}),  # loopback: never ingress
+    ("172.30.32.1", {"ha"}), ("172.30.32.2", {"ha", "ingress"}), ("::ffff:172.30.32.2", {"ha", "ingress"}),
+    ("192.0.2.7", {"robot"}), ("::ffff:192.0.2.7", {"robot"}),
+    ("192.0.2.8", set()), ("172.30.32.3", set()), ("172.30.33.1", set()), (None, set()), ("", set()),
+])
+def test_peer_classes(peer, classes):
+    got = {c for c in ("ingress", "ha", "robot") if web.peer_allowed(peer, c, "192.0.2.7")}
+    assert got == classes
+    assert not web.peer_allowed(peer, "admin", "192.0.2.7")
+
+
+def test_robot_class_is_nobody_without_device_ip():
+    assert not any(web.peer_allowed(p, "robot", "") for p in ("192.0.2.7", "127.0.0.1", "", None))
+
+
+def test_ingress_peer_is_one_named_constant():
+    assert web.INGRESS_PEERS == {"172.30.32.2"}
+    assert not web.INGRESS_PEERS & {"127.0.0.1", "::1"}
+    assert web.EXTRAS_PEERS == {"127.0.0.1", "::1", "172.30.32.1", "172.30.32.2"}
+
+
+class Ctx:
+    def __init__(self, *providers):
+        self.providers = providers
+
+
+class Routes:
+    def __init__(self, routes):
+        self.routes = routes
+
+
+async def echo(ctx, req, body):
+    return 200, {"body": body, "query": req.query}, {}
+
+
+def _raiser(exc):
+    async def handler(ctx, req, body):
+        raise exc
+    return handler
+
+
+ROUTES = Routes({
+    ("GET", "/api/p/echo"): (echo, "ha"),
+    ("POST", "/api/p/echo"): (echo, "ha"),
+    ("POST", "/api/p/danger"): (echo, "ingress"),
+    ("GET", "/api/p/robot"): (echo, "robot"),
+    ("GET", "/api/p/denied"): (_raiser(Denied("R13", "x")), "ha"),
+    ("GET", "/api/p/limited"): (_raiser(RateLimited("x")), "ha"),
+    ("GET", "/api/p/offline"): (_raiser(RobotOffline("x")), "ha"),
+    ("GET", "/api/p/html"): (lambda ctx, req, body: _html(), "ha"),
+})
+
+
+async def _html():
+    return 200, "<p>x</p>", {"Content-Type": "text/html; charset=utf-8"}
+
+
+async def _served(routes=ROUTES, device_ip=""):
+    return await web.serve("127.0.0.1", 0, state, ctx=Ctx(routes), device_ip=device_ip)
+
+
+async def call(server, method, path, body=b"", headers=None):
+    port = server.sockets[0].getsockname()[1]
+    status, hdrs, data = await http_request(port, method, path, body, headers, tls=False)
+    return status, hdrs, data
+
+
+JSON = {"Content-Type": "application/json"}
+
+
+def test_provider_routes_dispatch():
+    async def go():
+        server = await _served()
+        try:
+            status, _, data = await call(server, "GET", "/api/p/echo?x=1")
+            assert status == 200 and json.loads(data) == {"body": None, "query": "x=1"}
+            status, _, data = await call(server, "POST", "/api/hassio_ingress/tok/api/p/echo", b'{"a":1}', JSON)
+            assert status == 200 and json.loads(data)["body"] == {"a": 1}
+            assert (await call(server, "POST", "/api/p/echo", b'{"a":1}'))[0] == 415
+            assert (await call(server, "POST", "/api/p/echo", b'{"a":1}', {"Content-Type": "text/plain"}))[0] == 415
+            assert (await call(server, "POST", "/api/p/echo", b"[1]", JSON))[0] == 400
+            assert (await call(server, "POST", "/api/p/echo", b"nope", JSON))[0] == 400
+            assert (await call(server, "PUT", "/api/p/echo", b"{}", JSON))[0] == 405
+            assert (await call(server, "GET", "/api/p/echo/x"))[0] == 404  # exact paths only
+            assert (await call(server, "GET", "/api/p/denied"))[0] == 403
+            assert (await call(server, "GET", "/api/p/limited"))[0] == 429
+            assert (await call(server, "GET", "/api/p/offline"))[0] == 503
+            status, hdrs, data = await call(server, "GET", "/api/p/html")
+            assert status == 200 and hdrs["content-type"].startswith("text/html") and data == b"<p>x</p>"
+        finally:
+            await httpd.stop(server)
+    run(go())
+
+
+def test_loopback_is_not_ingress():
+    async def go():
+        server = await _served()
+        try:
+            status, _, data = await call(server, "POST", "/api/p/danger", b"{}", JSON)
+            assert status == 403 and "ingress" in json.loads(data)["error"]
+            assert (await call(server, "GET", "/api/p/robot"))[0] == 403  # no device_ip: nobody
+        finally:
+            await httpd.stop(server)
+    run(go())
+
+
+def test_ingress_proxy_address_gets_through(monkeypatch):
+    monkeypatch.setattr(web, "INGRESS_PEERS", {"127.0.0.1"})  # the test client stands in for the proxy
+
+    async def go():
+        server = await _served()
+        try:
+            status, _, data = await call(server, "POST", "/api/p/danger", b'{"a":2}', JSON)
+            assert status == 200 and json.loads(data)["body"] == {"a": 2}
+        finally:
+            await httpd.stop(server)
+    run(go())
+
+
+def test_robot_route_only_for_device_ip():
+    async def go():
+        server = await _served(device_ip="127.0.0.1")
+        try:
+            assert (await call(server, "GET", "/api/p/robot"))[0] == 200
+        finally:
+            await httpd.stop(server)
+    run(go())
+
+
+def test_lan_peer_is_denied_everything(monkeypatch):
+    """A LAN host on the host network: every path, known or not, answers 403 before any handler runs."""
+    monkeypatch.setattr(web, "EXTRAS_PEERS", set())
+    monkeypatch.setattr(web, "INGRESS_PEERS", set())
+    ran = []
+
+    async def handler(ctx, req, body):
+        ran.append(1)
+        return 200, {}, {}
+
+    async def go():
+        server = await web.serve("127.0.0.1", 0, state, command=lambda *a: ran.append(a),
+                                 ctx=Ctx(Routes({("GET", "/api/p/x"): (handler, "ha")})))
+        try:
+            for method, path in (("GET", "/api/state"), ("GET", "/api/p/x"), ("POST", "/api/command"),
+                                 ("GET", "/api/live/x"), ("POST", "/api/extras/x"), ("POST", "/api/say"),
+                                 ("GET", "/debug/mapprobe"), ("GET", "/nothing")):
+                assert (await call(server, method, path, b"{}", JSON))[0] == 403, path
+            assert ran == []
+        finally:
+            await httpd.stop(server)
+    run(go())
+
+
+@pytest.mark.parametrize("routes", [
+    {("GET", "/api/state"): (echo, "ha")}, {("POST", "/api/command"): (echo, "ingress")},
+    {("GET", "/api/live/x"): (echo, "ha")}, {("POST", "/api/extras/x"): (echo, "ha")},
+    {("POST", "/api/say"): (echo, "ha")}, {("POST", "/api/assistant"): (echo, "ha")},
+    {("GET", "/debug/mapprobe"): (echo, "ha")}, {("GET", "/api/hassio_ingress/x"): (echo, "ha")},
+    {("GET", "/api/p/x"): (echo, "admin")}, {("DELETE", "/api/p/x"): (echo, "ha")},
+    {("GET", "api/p/x"): (echo, "ha")}, {("GET", "/api/p/x?y=1"): (echo, "ha")},
+])
+def test_bad_provider_routes_refused_at_start(routes):
+    with pytest.raises(ValueError):
+        run(_served(Routes(routes)))
+
+
+def test_two_providers_on_one_route_refused():
+    async def go():
+        with pytest.raises(ValueError):
+            await web.serve("127.0.0.1", 0, state, ctx=Ctx(Routes({("GET", "/api/p/x"): (echo, "ha")}),
+                                                            Routes({("GET", "/api/p/x"): (echo, "ingress")})))
+    run(go())
+
+
+@pytest.mark.parametrize("peer, status", [("172.30.32.1", 403), ("192.0.2.8", 403), ("127.0.0.1", 404),
+                                          ("172.30.32.2", 404)])
+def test_mapprobe_keeps_its_peers(tmp_path, peer, status):
+    """/debug/mapprobe stays as in 0.1.9: loopback and the ingress proxy, not HA core (404 = allowed, no map yet)."""
+    req = SimpleNamespace(method="GET", peer=peer)
+    assert run(web.run_mapprobe(req, lambda: tmp_path / "none"))[0] == status
+
+
+from types import SimpleNamespace  # noqa: E402

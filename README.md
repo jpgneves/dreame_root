@@ -2,43 +2,80 @@
 
 A local stand-in for the MOVA cloud, so a MOVA V50 Ultra robot vacuum works in Home Assistant with its internet access blocked. The robot is not rooted and keeps its stock firmware.
 
-Local DNS points the robot's cloud names at Home Assistant, and this add-on answers in place of the vendor servers. The [Tasshack dreame-vacuum](https://github.com/Tasshack/dreame-vacuum) integration logs in to it as if it were the cloud.
+Local DNS points the robot's cloud names at your Home Assistant host. This add-on answers in place of the vendor servers and publishes the robot to Home Assistant over MQTT discovery, so no custom integration is needed.
 
 This project is not affiliated with MOVA or Dreame. Use it at your own risk.
 
 ## Status
 
-Version 0.1.7. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
+Version 0.3.0. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
 
-Checked on the real robot, with its internet access blocked:
+Checked on the real robot through the add-on's own entities (versions 0.1.9 and 0.2.0), with its internet access blocked:
 
-- It connects over TLS about 30 seconds after the add-on starts, and the integration starts cleanly against it.
-- Status, battery, consumables and settings reach Home Assistant. Setting changes (child lock, volume) are confirmed by the robot.
-- A room clean and return to base run from Home Assistant, and the live map updates while it cleans.
-- Room rename, cleaning history, history maps, the Wi-Fi map and the recovery map work.
-- Obstacle photos: the robot uploads each photo once, and later views come from the add-on's copy.
-- Near-live camera clips play (H.264, 864x480, 15 fps).
-- Real-time video plays through the add-on's proxy, with an external hub (see "Real-time video" below).
-- Station commands: auto-empty, mop wash pause and resume, mop drying start and stop, dust bag drying stop.
+- It connects over TLS about 30 seconds after the add-on starts. Its entities appear in Home Assistant over MQTT discovery (about 150 on this robot).
+- Status, battery and consumables reach Home Assistant. Switches, selects, numbers and the Do Not Disturb times change on the robot and read back.
+- A room clean, a zone clean and "go to point" run from Home Assistant, and stop and return to base work after each. A spot clean starts; the station washes the mops first, and the test stopped it before it left the dock.
 - Remote control moves the robot off the dock, and it returns to base afterwards.
-- Stopping the add-on and going back to another setup works.
-- Schedules: create, edit, enable and delete from Home Assistant. The robot merges one written entry by id and keeps the others.
-- Extra buttons and sensors: voice test sound, schedule list, extra zone and second clean status.
-- Voice packs: the add-on serves a pack from `/share` and the robot installs it.
-- The robot speaks a text sent from Home Assistant, and a push-to-talk assistant records from its microphone and answers through its speaker. Both need the external hub.
+- All five consumable resets (main brush, side brush, filter, sensors, wheel). The buttons are disabled by default, and each part takes one press per minute.
+- Station: auto-empty and dust bag drying.
+- Schedules: create, enable, disable and delete. The robot stores the entry exactly as written and keeps the others.
+- The map page shows the live map. Room rename and no-go zones work, and so does undo.
+- Map backup and restore: the add-on keeps the robot's map archives. In the test a room was renamed, then the backup taken before the rename was restored. The room got its old name back, and nothing else in the map changed (rooms, zones, dock position and image all the same).
+- Gallery: saved maps, cleaning history maps and the Wi-Fi map.
+- Real-time video plays through the built-in hub.
+- The setup page checks the certificate, ports, DNS names, the MQTT broker, the robot and real-time video. All 19 checks pass on this install.
 
-Not tested live: resetting a consumable, because it cannot be undone. It goes through the same command path as the settings above. Mop again, skip current area and find pet also wait for a live test: mop again needs a finished clean with dirty areas, and the other two move the robot.
+Checked with version 0.1 through the Tasshack integration, and not run again since: mop wash pause and resume, mop drying start and stop, obstacle photos (uploaded once, later views from the add-on's copy), near-live camera clips (H.264, 864x480, 15 fps), voice packs from `/share`, and text spoken through the robot's speaker with a push-to-talk assistant (these two used a separate hub add-on).
+
+Tested on the real robot with version 0.3.0 (06/12/2026). Every map edit ran on the saved map with a backup taken first, and was undone or restored afterwards:
+
+- Map edits: no-go zones, thresholds, impassable thresholds and ramps, curtains, low-lying areas, carpets (add), furniture (add, move, remove), room type and floor material. Each one was read back from the map the robot uploaded, then undone.
+- Map merge, split and restore, behind `map_destructive`. After the restore, the rooms, zones, thresholds, carpets and furniture matched the backup.
+- Per-room settings and the cleaning order, read back from the robot's own map frames.
+- Shortcuts: create, rename, pin, edit, run (from the map page's Run button and from Home Assistant) and delete.
+- Schedules that run rooms or a shortcut, and cruise schedules (create, enable, disable, delete). A shortcut used by a schedule cannot be deleted.
+- Settings: dust bag drying time, high-frequency auto-empty and its area, detergents, obstacle crossing mode, carpet cleaning, stain and dynamic obstacle cleaning, video prompt level, extra Do Not Disturb periods, the time zone, and the multi-floor setting.
+- Camera PIN change (old to new and back). Real-time video worked after each change.
+- The five pet sounds: the robot answered each one with code 0.
+
+Not tested live:
+
+- Remapping and map delete. Testing them would mean mapping the house again.
+- Saving or discarding a temporary map, carpet cleaning settings (this map has none) and removing a carpet.
+- Video fill light and the voice language list.
+- Finding the Mosquitto broker add-on by itself. The test install uses its own broker, set in `mqtt_host`.
+- The add-on's own DNS server (option `dns`). The test install uses its own DNS server.
+- Mop again, skip current area and find pet.
+
+Known limits:
+
+- The robot sends no real-time video while Do Not Disturb is on.
+- After an add-on restart, real-time video comes back in two to six minutes, once the robot's video service reconnects. The setup page's video check stays red until then.
+- Per-room settings and the cleaning order disappeared once during these tests. Merge, split, restore and a stopped mapping run all happened in that window, and which one cleared them is not known. Write them down before any `map_destructive` edit and set them again afterwards.
+- Changing a room's type clears that room's floor material on the robot. Set the floor again afterwards.
+- The robot keeps tassels off carpets, sets the room of new furniture itself and snaps furniture to its grid.
+- After an add-on restart, merge, split, delete and restore answer "temporary map state unknown" until the robot sends a map. A small edit (add a no-go zone and undo it) or the start of a clean makes it send one.
+
+## Added in 0.3.0
+
+Map page: no-go zones, no-mop zones and virtual walls, thresholds and ramps, curtains, low-lying areas, carpets, furniture, room type and floor material, per-room settings and cleaning order, merge of up to 20 rooms, and the multi-floor setting (6.7). Remapping needs multi-floor on while a saved map exists, so a new map cannot replace the saved one.
+
+Cleaning: shortcuts (create, edit, rename, pin, run, delete; delete answers only through Home Assistant ingress, asks for the shortcut's name and saves its tasks first), schedules that run a shortcut or a CleanGenius clean, and cruise schedules (timed camera patrols through up to 20 points).
+
+Settings and camera: extra Do Not Disturb periods, high-frequency auto-empty with its area, detergent settings, obstacle crossing mode, video prompt level, voice language from the robot's list, the robot's time zone set to Home Assistant's, video fill light (only while a viewer is open), five sounds to tease a pet, and the camera PIN change on the setup page behind the `camera_pin_change` option (off by default).
+
+Not built: walls and doors (hidden in the vendor app for this robot), pet cruise, removing or resetting the camera PIN, and the robot's automation page.
 
 ## What you need
 
 1. A chain and key the robot accepts. The robot only accepts a chain under the vendor's own root, and a certificate authority of your own is refused. This repository does not include one and does not say how to get one.
-2. The Tasshack integration, with one local change: its HTTP client must trust the same private root its MQTT client already trusts (`private_ca=True`). See `docs/HA-INTEGRATION.md`.
-3. Local DNS overrides for the robot's MQTT name and the API name (see `addon/README.md`).
-4. Home Assistant OS or Supervised, to run the add-on.
+2. Local DNS overrides for the robot's cloud names, or the add-on's own DNS server (option `dns`). See [addon/README.md](addon/README.md).
+3. The robot's internet access blocked in your router.
+4. Home Assistant OS or Supervised, and an MQTT broker. With `mqtt_host` empty the add-on asks the Supervisor for the Mosquitto broker add-on.
 
 ## Install
 
-See [addon/README.md](addon/README.md).
+See [addon/README.md](addon/README.md). The add-on's setup page (Open Web UI) checks each step and says what is missing.
 
 ## Safety
 
@@ -48,19 +85,29 @@ Some robot commands cannot be undone, so everything sent to the robot goes throu
 - No writes or actions on the factory and test service (siid 99). One of these tests put the robot into factory test mode, and only a power cycle got it out.
 - A file upload request deletes the robot's own copy, so each robot path is requested once, ever. A ledger on disk records it before the request goes out.
 - No licence push with missing fields.
+- Map edits that replace a map (merge, split, delete, restore, remapping) are off until you turn on `map_destructive`. Each one asks you to type the map or room name, and takes a backup of the map first.
+- Deleting a shortcut, changing the multi-floor setting and changing the camera PIN answer only through Home Assistant ingress (the PIN change is on the setup page), each with a one-time guard ticket. PIN removal and forgot-PIN are blocked. A PIN change stops after at most two failed checks (the robot locks the camera after five).
 
 The debug endpoint has no password. It answers only through Home Assistant ingress and is not published on the network.
 
 ## Real-time video
 
-Near-live clips need only `ffmpeg`. Real-time video also needs a separate hub (`python -m mova_local.hub`, Python 3.13+), the camera vendor's own library, and a small wrapper program around it. None of these are included and the wrapper is not written yet, so real-time video does not work from this repository alone.
+Near-live clips need only `ffmpeg`. Real-time video also needs the hub: turn on the `hub` option, or run it alone with `python -m mova_local.hub`. The hub has its own client for the robot's peer-to-peer video (`mova_local/hub/xnet`, no vendor library).
+
+The hub listens on port 8883. If another add-on already uses that port, move it to another host port and set `hub_passthrough` to `host:port`; the hub then forwards that add-on's clients to it.
+
+## The Tasshack integration
+
+Version 0.1 used the [Tasshack dreame-vacuum](https://github.com/Tasshack/dreame-vacuum) integration. It still works: turn on `integration_api` and set `discovery_set` to `extras`. See `docs/HA-INTEGRATION.md`.
 
 ## Documentation
 
 - `docs/PROTOCOL.md`: what the robot sends and expects
-- `docs/HA-INTEGRATION.md`: what the integration calls
+- `docs/ENTITIES.md`: the Home Assistant entities
+- `docs/EXTRAS.md`: schedules, voice packs, speech and the other extras
 - `docs/RULES.md`: safety rules and config options
 - `docs/VIDEO.md`: clips and real-time video
+- `docs/HA-INTEGRATION.md`: what the Tasshack integration calls
 - `docs/PLAN.md`: design and build order
 
 ## Development

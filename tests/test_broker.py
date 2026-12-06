@@ -261,3 +261,77 @@ def test_stop_closes_sessions(tls_files):
 
 def test_client_ssl_helper_is_test_only():
     assert client_ssl().verify_mode == ssl.CERT_NONE
+
+
+# PHASE2 §E S0: integration_api gate, per-peer counters (D2 step 3), first robot peer (D1)
+
+
+def test_integration_api_off_refuses_other_clients(tls_files):
+    async def go():
+        async with running(tls_files, integration_api=False) as (b, port):
+            c = await Client.open(port, INTEGRATION)
+            assert c.connack.return_code == 5 and await c.closed()
+            assert INTEGRATION not in b.sessions
+            robot = await Client.open(port, ROBOT)  # the robot is not an integration client
+            assert robot.connack.return_code == 0 and b.robot_online
+        async with running(tls_files, integration_api=True) as (b, port):  # positive control
+            c = await Client.open(port, INTEGRATION)
+            assert c.connack.return_code == 0
+    run(go())
+
+
+def test_counts_tcp_accepted_and_failed_handshakes(tls_files):
+    async def go():
+        async with running(tls_files) as (b, port):
+            assert b.peer_counters() == {}
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(m.build_connect(ROBOT))  # plain TCP: the TLS handshake fails
+            await asyncio.wait_for(r.read(4096), 2)
+            w.close()
+            for _ in range(50):
+                if b.peer_counters().get("127.0.0.1", {}).get("tls_failed"):
+                    break
+                await asyncio.sleep(0.02)
+            assert b.peer_counters() == {"127.0.0.1": {"tcp_accepted": 1, "tls_failed": 1}}
+            robot = await Client.open(port, ROBOT)  # a TLS client counts as accepted, not failed
+            assert robot.connack.return_code == 0
+            assert b.peer_counters() == {"127.0.0.1": {"tcp_accepted": 2, "tls_failed": 1}}
+    run(go())
+
+
+def test_handshake_timeout_counts_as_failed(tls_files, monkeypatch):
+    from mova_local import broker as broker_mod
+    monkeypatch.setattr(broker_mod, "HANDSHAKE_TIMEOUT", 0.2)
+
+    async def go():
+        async with running(tls_files) as (b, port):
+            r, w = await asyncio.open_connection("127.0.0.1", port)  # sends nothing
+            assert await asyncio.wait_for(r.read(), 2) == b""  # closed by the broker
+            w.close()
+            assert b.peer_counters()["127.0.0.1"]["tls_failed"] == 1
+    run(go())
+
+
+def test_peer_counters_are_capped():
+    b = Broker(DID)
+    for i in range(300):
+        b._count(f"198.51.100.{i % 250}" if i < 250 else f"203.0.113.{i - 250}", "tcp_accepted")
+    counters = b.peer_counters()
+    assert len(counters) <= 65 and sum(c["tcp_accepted"] for c in counters.values()) == 300
+    assert counters["other"]["tcp_accepted"] == 300 - 64
+
+
+def test_first_robot_connect_reports_its_peer_once(tls_files):
+    async def go():
+        async with running(tls_files) as (b, port):
+            seen = []
+            b.on_robot_peer(seen.append)
+            c = await Client.open(port, INTEGRATION)
+            assert c.connack.return_code == 0 and seen == []  # not a robot
+            other = await Client.open(port, "device_2000000002")
+            assert other.connack.return_code == 5 and seen == []  # refused robot ids do not count
+            robot = await Client.open(port, ROBOT)
+            assert robot.connack.return_code == 0 and seen == ["127.0.0.1"]
+            again = await Client.open(port, ROBOT)  # takeover
+            assert again.connack.return_code == 0 and seen == ["127.0.0.1"]
+    run(go())

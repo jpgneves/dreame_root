@@ -194,3 +194,10 @@ class Store:
         if not isinstance(did, str) or not _DID.fullmatch(did):
             raise ValueError("device id must be decimal digits")  # R7: never "unknown"
         self.write_atomic(DID_FILE, did.encode())
+
+    def read_json(self, name):
+        """Parsed JSON of a file under the root, or None when it is missing or unreadable. Never logs the content."""
+        try:
+            return json.loads((self.root / name).read_bytes())
+        except (OSError, ValueError, RecursionError):
+            return None

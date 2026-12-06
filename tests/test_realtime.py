@@ -15,12 +15,17 @@ FLV = b"FLV\x01\x05" + b"\x00" * 4000
 
 
 @contextlib.asynccontextmanager
-async def fake_hub(status=200, pieces=50):
-    """Stands in for the hub's /live.flv: streams pieces until the client goes, or answers status."""
+async def fake_hub(status=200, pieces=50, first=None, hang=False):
+    """Stands in for the hub's /live.flv: streams pieces until the client goes, or answers status.
+    first: the status of the first request only (then status). hang: never answer (a puller still waiting)."""
     seen = {"requests": 0, "closed": 0}
 
     async def handle(req):
         seen["requests"] += 1
+        if hang:
+            await asyncio.sleep(3600)
+        if first is not None and seen["requests"] == 1:
+            return first, {"error": "x"}, {}
         if status != 200:
             return status, {"error": "x"}, {}
         left = iter([FLV] + [b"\x09" * 1000] * pieces)
@@ -284,4 +289,51 @@ def test_cancel_during_monitor_start_still_sends_monitor_end(tls_files, tmp_path
             with pytest.raises(asyncio.CancelledError):
                 await task
             assert cam.viewers == 0 and cam._rt is None and cam._keep is None
+    run(go())
+
+
+def test_a_cold_start_502_is_retried_once_on_the_same_monitor(tls_files, tmp_path):
+    """Live 06/12: the first pull after the robot sat idle often gets no video within the puller's 15 s; the next
+    one, seconds later, streams. The hub answers 502 then; one retry keeps the monitor open."""
+    async def go():
+        async with fake_hub(first=502, pieces=100) as (url, hub):
+            async with app_ctx(tls_files, tmp_path, camera_pin=PIN, rt_url=url) as (app, c, _, _):
+                seen = []
+                bot = asyncio.create_task(robot_side(app, c, seen))
+                status, _, r, w = await open_flv(app)
+                assert status == 200 and hub["requests"] == 2
+                assert [v["operation"] for v in monitors(seen)] == ["start"]  # one monitor for both pulls
+                w.close()
+                await until(lambda: len(monitors(seen)) == 2)  # the viewer left: monitor end
+                bot.cancel()
+    run(go())
+
+
+def test_a_502_twice_gives_502_and_ends_the_monitor(tls_files, tmp_path):
+    async def go():
+        async with fake_hub(status=502) as (url, hub):
+            async with app_ctx(tls_files, tmp_path, camera_pin=PIN, rt_url=url) as (app, c, _, _):
+                seen = []
+                bot = asyncio.create_task(robot_side(app, c, seen))
+                status, _, _, w = await open_flv(app)
+                assert status == 502 and hub["requests"] == 2
+                assert [v["operation"] for v in monitors(seen)] == ["start", "end"] and app.camera.viewers == 0
+                w.close()
+                bot.cancel()
+    run(go())
+
+
+def test_a_cancelled_pull_leaves_no_viewer_and_ends_the_monitor(tls_files, tmp_path):
+    """Live 06/12: the setup check's 15 s timeout cancelled pull_frame while the hub's puller still waited (it gives
+    up after ~60 s). The viewer was never released: the robot kept encoding and later checks were skipped."""
+    async def go():
+        async with fake_hub(hang=True) as (url, hub):
+            async with app_ctx(tls_files, tmp_path, camera_pin=PIN, rt_url=url) as (app, c, _, _):
+                seen = []
+                bot = asyncio.create_task(robot_side(app, c, seen))
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(app.camera.pull_frame(), 0.5)
+                await until(lambda: len(monitors(seen)) == 2)
+                assert [v["operation"] for v in monitors(seen)] == ["start", "end"] and app.camera.viewers == 0
+                bot.cancel()
     run(go())

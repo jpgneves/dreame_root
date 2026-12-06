@@ -121,7 +121,7 @@ Adds rectangles to the clean that is running now.
 | HH:MM | start time, 24 h |
 | week | 7 characters `0`/`1`; index 0 = Sunday … 6 = Saturday |
 | loop | `0` when week is `0000000` (one-shot), else `1` |
-| mapId | `0` in entries this add-on writes |
+| mapId | the selected map's id in room, shortcut and CleanGenius entries this add-on writes (§3.6); `0` in whole-house and zone entries |
 | mode | whole-house: water level (read as `mode & 63`) |
 | mop | 32-bit packed integer, below |
 | area | `0` or empty = whole house; `D:<JSON list of rectangles>` = zones; comma list of room codes = rooms (or room ids, for CleanGenius) |
@@ -189,10 +189,15 @@ Decoded entry as JSON (sensor attribute, §4.6), key names fixed by this spec [i
 - `quick`: `command_id`.
 - `unknown`: `{}`.
 
-Encoding (whole house only; the only kind this add-on writes) [observed]:
+Encoding, whole house [observed]:
 - `mapId` 0, `mode` = water, `area` `0`.
 - `mop` = route | clean type << 4 | quick 0 | mop effect 3 << 22 | suction << 24 | times << 28 | temperature 0.
 - Mop effect is always 3 on this model [observed].
+
+Encoding, rooms and zones (PHASE2 §A9, slice F9):
+- `mapId` 0, `mode` 0, `mop` 0 [inferred: as the decode vectors; the robot's own form for these two fields is unpinned until a written entry is read back live].
+- rooms: `area` = the room codes, `,`-separated, one per room (the room code layout above, mop effect 3, temperature 0).
+- zones: `area` = `D:` and the rectangles as compact JSON, `[[x1,y1,x2,y2],...]`, 1 to 5 of them.
 
 Test vectors, confirmed by running the reference encoder [observed]:
 
@@ -221,9 +226,9 @@ Rules for every schedule endpoint (create, replace, enable, delete):
 Create and enable writes are not trusted until the live test in §12 slice 1 has passed. Delete uses action 8/1 and is not affected by A or B.
 
 ### 3.6 `POST /api/extras/schedule`
-Creates a whole-house schedule, or replaces the one with `id`.
+Creates a whole-house, rooms, zones, shortcut or CleanGenius schedule, or replaces the one with `id`.
 - Body keys [observed]:
-  - required: `time`, `days`, `enabled`, `kind`, `suction`, `route`, `water`, `clean_type`, `times`;
+  - required: `time`, `days`, `enabled`, `kind`, and by kind: `house` `suction`, `route`, `water`, `clean_type`, `times`; `rooms` `rooms`; `zones` `zones`; `shortcut` `shortcut`; `cleangenius` `smart_clean_mode`, `turbidity`, `room_ids` (phase 3, not live-tested);
   - optional: `id`.
 - Validation [observed]:
 
@@ -233,14 +238,24 @@ Creates a whole-house schedule, or replaces the one with `id`.
 | `time` | `HH:MM`, 00:00 to 23:59 |
 | `days` | list of distinct integers 0..6, 0 = Sunday; empty = once |
 | `enabled` | boolean |
-| `kind` | exactly `"house"` |
+| `kind` | `"house"`, `"rooms"`, `"zones"`, `"shortcut"` or `"cleangenius"` |
+| `rooms` | 1 to 32 objects with distinct `room` 1..255 (a room of the current map, else 409 "no map yet" or 400), `times` 1..3, `route` 1..4, `suction` 0..3, `clean_type` 0..3 (room numbering of §3.4), `water` 1..32 |
+| `zones` | 1 to 5 rectangles `[x1, y1, x2, y2]`, integers of absolute value at most 99999, x1 < x2, y1 < y2 |
 | `suction` | 0..3 |
 | `route` | 1..4 |
 | `water` | 1..32 |
 | `clean_type` | 1..4 |
 | `times` | 1..3 |
+| `shortcut` | integer 1..9999 and present in a fresh read of 4.48 (the robot's shortcut list), else 400; no 4.48 yet: 409 |
+| `smart_clean_mode` | 2 or 3 [inferred: Tasshack `types.py:807-812`; no CleanGenius schedule observed] |
+| `turbidity` | 1 or 2 |
+| `room_ids` | up to 32 distinct integers 1..255, each a room of the current map (as `rooms`); empty = whole house |
 
-- With `id`: refuse with 409 unless the existing entry decodes as type `whole-house` and its enable field is not `3`. A rooms, zones, CleanGenius or quick schedule made in the app is never overwritten [inferred].
+- Encoding (phase 3, from the vendor app, report tasks.md):
+  - `shortcut`: mop = shortcut id << 8, area `0`.
+  - `cleangenius`: mop = `smart_clean_mode` | (8 + `turbidity`) << 4 (turbidity 1 gives 9, 2 gives 10), area `0` or the room ids as a comma list.
+- Map-id rule: `rooms`, `shortcut` and `cleangenius` entries carry the selected map's id (the `selected` entry of the last saved-map upload `/9`). While no selected map is known they answer 409 and nothing is sent. `house` and `zones` entries keep map id `0`, as before. A CleanGenius entry with area `0` also carries the map id [inferred].
+- With `id`: refuse with 409 unless the existing entry decodes as the same kind (`whole-house`, `rooms`, `zones`, `quick` for `shortcut`, `cleangenius`) and its enable field is not `3`. A replace never changes the kind of an entry [inferred].
 - Without `id`: refuse with 409 when 10 entries already exist. The new id = the highest existing id + 1, or 1 [observed].
 - Robot: `set_properties` 8.2 with the encoded entry (§3.4), in the write form of §3.5 [observed for `single`].
 - Response: as in §3.5, plus `"entry": "<entry string written>"` [observed].
@@ -257,6 +272,26 @@ Creates a whole-house schedule, or replaces the one with `id`.
 - The id must be present in the fresh 8.2, else 400.
 - Robot: action 8/1 with piid 3 = the id as a decimal string [observed].
 - Response: as in §3.5, without `entry`.
+
+### 3.9 Shortcuts (`/api/shortcuts`, phase 3, `shortcuts.py`)
+Saved multi-step cleans of the vendor app, over action 4/8 with piid 10 = compact JSON `{"cmd", "params"}` (report tasks.md; Tasshack `dreame/device.py:3785-3801, 6317-6400`). Live-tested 06/12: create, rename, pin, edit, run (4/8 path and POST /api/shortcuts/run), delete.
+- `GET /api/shortcuts` (peer `ha`): one fresh 4.48 read, `{"shortcuts": [{"id", "name", "running", "pinned"}], "max": 10, "map_id"}`.
+- `POST /api/shortcuts/tasks` `{"id"}` (`ha`): `GET_COMMAND_BY_ID`, the shortcut's task list.
+- `POST /api/shortcuts/create` `{"name", "tasks"}` (`ha`): `EDIT_COMMAND` type 1 with the name in base64, the tasks and the selected map id. New id = the lowest free id from 32. At most 10 shortcuts; a name already used answers 409.
+- `POST /api/shortcuts/edit` `{"id", "tasks"}` and `POST /api/shortcuts/rename` `{"id", "name"}` (`ha`): `EDIT_COMMAND` type 2 and type 3.
+- `POST /api/shortcuts/pin` `{"id", "pin": bool}` (`ha`): the app's pin form. What the robot does with it is [unpinned]; the tasks are journaled first in case it drops them.
+- `POST /api/shortcuts/delete` `{"id", "confirm": <name>, "ignore_schedules"?}`: class X, ingress only. A schedule (8.2) that runs the shortcut answers 409 with its ids unless `ignore_schedules` is true. The tasks are read and journaled first (nothing is deleted when they cannot be read), then a guard ticket of kind `shortcut` (R17) and `EDIT_COMMAND` type 4.
+- Tasks: 1 to 10 steps, each a list of room items `[room or -1, suction, water 1..32, times, clean type 0..3, packed route/mop water/mop effect, mop temperature]` or zone items `[-2, suction, water, times, clean type, x0, y0, x1, y1, index, packed, mop temperature]`. Room items need the live map to check the room ids (409 without it).
+- Id 25 (the app's custom clean) is never edited, renamed or deleted. Running a shortcut stays `start_shortcut` (4/1 status 25).
+- Every edit shares one rate key, one per 2 s. Journal `/data/shortcut_edits.jsonl`: one line per attempted edit, written before the call, with the values before the edit, so a deleted shortcut can be created again through `create`.
+
+### 3.10 Cruise schedules (`/api/cruise`, phase 3, `cruise.py`)
+Timed camera patrols through points, property 8.5 (report tasks.md). Live-tested 06/12: create, enable, disable, delete.
+- 8.5 reads as base64url of zlib-compressed JSON: a list of `{"id", "enable", "mapId", "hour", "week", "loop", "spoint", "tpoint"}`. A write is base64url of one uncompressed item; delete is action 8/2 with piid 3 = the id. Whether the robot wants `=` padding is [unpinned].
+- `GET /api/cruise` (`ha`): `{"tasks", "max_tasks": 10, "max_points": 20, "map_id"}`.
+- `POST /api/cruise/create` `{"time", "days", "enabled", "points": [[x, y], ...]}` (`ha`): 1 to 20 points, written as `tpoint` `[x, y, 0, 1]` with the selected map id. 409 without a selected map or with 10 tasks. New id = the highest + 1.
+- `POST /api/cruise/enable` `{"id", "enabled"}` and `POST /api/cruise/delete` `{"id"}` (`ha`).
+- Each write reads 8.5 before and after. A lost id, a missing written id or a deleted id still listed answers 502 with `before` (8.5 as read before, ready to restore by hand). Writes and deletes share one rate key, one per 2 s. `days` 0 = Sunday, as in 8.2 [inferred].
 
 ## 4. Discovery entities
 
@@ -331,6 +366,15 @@ Sources and freshness:
 
 ### 4.7 Dropped
 The reference also published German-named duplicates of integration sensors (for example `batterie`, `fehler`, `hauptburste`, `entkalker`). They are not ported. The HA notification package uses `sensor.<P>_entkalker`; change it (§9) [observed].
+
+### 4.8 Tease-pet sounds (phase 3, `teasepet.py`)
+Five buttons, `button.<P>_tease_pet_meow`, `_woof`, `_footsteps`, `_purring`, `_tick_tock`: action 7/2 with `in: [{"piid": 4, "value": 684..688}]` (report camera.md; guard R20 allows only these). They exist once 4.22 reads as an int.
+- One sound per 5 s, checked before anything is read or sent.
+- A press reads 4.22 fresh. When bit 16 (pet detection, the switch `ai_pet_detection`) is off, it first sets 4.22 to the old value with bit 16 added, as the app does. The bit stays on afterwards.
+- Live-tested 06/12: all five sounds answered code 0.
+
+### 4.9 Video fill light (phase 3, `camera.FillLight`)
+Number `<P>_video_fill_light` (40..100 %) and switch `<P>_video_fill_light_auto` (on = `"101"`, off = `"40"`). Write: action 10001/3 piid 9 with the JSON string `{"session": <viewer session>, "value": "40".."101"}`, then one read of 10001.9 (report camera.md; Tasshack `device.py:6171-6182`). Guard R20 denies a missing session, so both entities are available only while a real-time viewer is open. They exist once 10001.9 has been read. Not live-tested.
 
 ## 5. Voice packs
 
@@ -452,6 +496,16 @@ Consumer: the HA assistant package. Its `rest_command` has a 180 s timeout. The 
   - assistant: about 15 + 15 + 3 × 120 + 200 s, so it can outlast the consumer's 180 s. Give the whole request a total of 170 s, then send intercom end, close the viewer and answer 504.
   - say: give it a total of 190 s (consumer timeout 200 s).
 
+### 6.7 Camera PIN change (phase 3, `camera.py`, setup page section 6)
+Changes a known camera PIN to a new one (report camera.md; PLAN3 §2). Setting a first PIN, removing the PIN (10001/4 piid 1103) and forgot-PIN (1104) are not built; the guard denies 1103 and 1104 from every origin. Not live-tested.
+- Route: `POST /api/setup/camera/pin` `{"new_pin", "new_pin_again", "stored_in_password_manager": true}` (4 digits, typed twice, not the current PIN), ingress only. Store the new PIN in your password manager before the call.
+- Refused with 403 while the option `camera_pin_change` is off (the default), and with 409 when the add-on option `camera_pin` is set (an option wins over `setup.json` at the next start, so the old PIN would be tried again) or `setup.json` does not hold the PIN the camera runs with.
+- Also refused with 409 while clips or a viewer run, within 10 minutes of the last attempt, with an unsettled pending change, or while the PIN latch is set.
+- Order: verify the old PIN (piid 1102) and require code 2; write `camera_pin_pending` to `setup.json`; a guard ticket of kind `pin` over the exact params; 1101 `{oldcode, newcode, session}`; then verify the new PIN once and, if it fails, the old PIN once. "changed" stores the new PIN in `setup.json`; "unchanged" keeps the old one; if neither answers code 2 the latch is set and video stops. At most 2 failed tries of the robot's 5.
+- Code 3 (locked), or a wrong answer with fail count 4 or more, stops at once and sets a hard latch that only `POST /api/setup/camera/pin_latch/clear` ends.
+- After a restart with a pending change, it is settled at the first PIN verify.
+- No PIN or PIN hash appears in logs, errors or answers. `GET /api/setup/status` carries `camera: {wired, pin_state, pin_pending, pin_change, pin_change_blocked}`.
+
 ## 7. Robot Wi-Fi
 Not ported (§10). The add-on never sends `wifi.info` with `get_ap`, so it never asks the robot for its saved networks and their passwords. The guard keeps allowing `wifi.info` with empty params only. No payload scrubber is built; §2.5 (never log payload values) still applies [inferred].
 
@@ -487,7 +541,7 @@ Not ported (§10). The add-on never sends `wifi.info` with `get_ap`, so it never
 | Talk web page, its WebSocket and the hub's live talk endpoint | no consumer (the panel and packages do not use them) |
 | Album web page | no consumer: the HA album package uses an HA camera entity and HA's media folder |
 | Last recording kept on disk | privacy (§6.5) |
-| Writing room, zone, CleanGenius or quick schedules | no consumer; decode only |
+| Writing CleanGenius or quick schedules | no consumer; decode only |
 
 ## 11. Open questions
 1. Resolved: 7.4 value shape and catalogue format are in §5.2.

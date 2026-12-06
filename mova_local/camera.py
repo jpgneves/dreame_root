@@ -5,6 +5,11 @@ Every camera command is an action on siid 10001 through robot.call, so the one g
 touches the ledger and never retries a 4/6. Clip ends use `interupt` and the loop never exits with a
 clip open (R8). Clips and real-time never run together, and real time keeps the session alive every 20 s
 while a viewer exists and sends monitor `end` when the last one leaves (R8).
+
+PLAN3 (slice D): the PIN latch (B1; a hard latch, code 3 or one try left, survives a PIN change and needs the setup
+page's clear), the PIN change (§2: change_pin, settled at the first verify after a restart with a pending key in
+setup.json; routes in onboard.py), and FillLight, a provider for the fill light of live video.
+Slice W wiring: onboard.Onboard(store, options, camera=camera) and providers [..., camera_mod.FillLight(camera)].
 """
 import asyncio
 import hashlib
@@ -16,9 +21,9 @@ import secrets
 import time
 from urllib.parse import urlsplit
 
-from . import httpd
+from . import guard, httpd, replies
 from .broker import RobotOffline
-from .guard import Denied
+from .guard import SETUP_FILE, Denied
 from .robot import RobotError
 
 log = logging.getLogger(__name__)
@@ -48,10 +53,25 @@ CALL_ERRORS = (RobotOffline, RobotError, TimeoutError, Denied)
 KEEPALIVE = 20.0
 RT_CONNECT_TIMEOUT = 5.0
 RT_READ_TIMEOUT = 20.0
+RT_ATTEMPTS = 2  # live 06/12: a cold first pull after an idle spell often gets no video; the next one streams
+# PLAN3 B1: {code, fail, pin_check}; while it holds, no PIN verify is sent. PIN-equivalent (pin_check falls to 10^4
+# guesses for a 4-digit PIN), so it is written 0600 like setup.json (Store.write_atomic).
+PIN_LATCH = "pin_latch.json"
+HARD_FAIL = 4  # failed tries after which one more locks the camera (5 lock, camera.md): such a latch needs a clear
+# PLAN3 §2 PIN change
+NEW_PIN = re.compile(r"[0-9]{4}")  # camera.md: the app's PIN has 4 digits (this.digit = 4)
+PENDING = "camera_pin_pending"  # setup.json key: the new PIN between the 1101 and its confirming verify
+PIN_CHANGE_PERIOD = 600.0  # one PIN change per 10 min
+FILL = (10001, 9)  # fill-light brightness: "40".."100", "101" = auto (camera.md; live 06/12 reads "101")
+FILL_MIN, FILL_MAX, FILL_AUTO = 40, 100, "101"
 
 
 class ClipFailed(Exception):
     pass
+
+
+class PinLocked(ClipFailed):
+    """The robot answered a wrong PIN (1) or a locked camera (3): no verify is sent until the latch is cleared."""
 
 
 class Busy(Exception):
@@ -105,6 +125,32 @@ def _code(result):
     return result.get("code", 0) if isinstance(result, dict) else 0
 
 
+def _shape(result):
+    """For live test T0: top keys, out piids, value types and JSON key names. Never a value (an echo holds the hash)."""
+    if not isinstance(result, dict):
+        return type(result).__name__
+    items = []
+    for i in result.get("out") if isinstance(result.get("out"), list) else ():
+        value = i.get("value") if isinstance(i, dict) else None
+        try:
+            decoded = json.loads(value) if isinstance(value, str) else value
+        except (ValueError, RecursionError):
+            decoded = None
+        keys = sorted(decoded)[:8] if isinstance(decoded, dict) else None
+        items.append((i.get("piid") if isinstance(i, dict) else None, type(value).__name__, keys))
+    return f"{sorted(result)[:8]} out {items[:4]}"[:300]
+
+
+def _near_lock(reply):
+    """A wrong answer whose fail count leaves one try or none before the lock."""
+    return reply[0] == replies.PIN_WRONG and type(reply[1]) is int and reply[1] >= HARD_FAIL
+
+
+def _wire(pin):
+    """§3: the lowercase sha256 hex of a PIN, as 1102 and 1101 carry it. Never logged."""
+    return hashlib.sha256(pin.encode()).hexdigest()
+
+
 def child_env():
     """The environment of an ffmpeg child: PATH only, so SUPERVISOR_TOKEN (EXTRAS §2.6) is never inherited."""
     return {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
@@ -131,6 +177,8 @@ class Camera:
         self._ended = None  # monotonic time the last clip ended
         self._task = None
         self._new_segment = asyncio.Event()
+        self._changing = False  # a PIN change is in flight: no verify, clip or viewer may start (PLAN3 §2)
+        self._last_change = None  # monotonic start of the last PIN change attempt
 
     @property
     def running(self):
@@ -143,12 +191,186 @@ class Camera:
         return await self.robot.call("action", {"siid": SIID, "aiid": aiid, "in": [{"piid": piid, "value": payload}]},
                                      CALL_TIMEOUT)
 
+    # PIN latch (PLAN3 B1): 5 wrong verifies lock the camera (camera.md), so the first wrong answer stops them all
+    _latched = None  # in-memory copy: the latch holds even when its file cannot be written
+
+    def _pin_check(self):
+        """sha256 of the PIN's wire hash: tells a changed PIN apart. Not a secret-free value: a 4-digit PIN falls to
+        10^4 guesses, so the latch file is PIN-equivalent (0600)."""
+        wire = hashlib.sha256(self.pin.encode()).hexdigest()
+        return hashlib.sha256(wire.encode()).hexdigest()
+
+    @property
+    def pin_state(self):
+        """None, or {"code": 1 wrong | 3 locked, "fail": failed tries or None} while verifies are stopped.
+        A changed PIN drops a latch, except a hard one (code 3, or fail >= HARD_FAIL): one more try could lock the
+        camera, so only the operator's clear (reset_pin_latch) ends it (S0 audit)."""
+        latch = self._latched or self.store.read_json(PIN_LATCH)
+        if not isinstance(latch, dict):
+            return None
+        code, fail = latch.get("code"), latch.get("fail")
+        hard = code == replies.PIN_LOCKED or (type(fail) is int and fail >= HARD_FAIL)
+        if not hard and latch.get("pin_check") != self._pin_check():
+            return None  # one for an older PIN: unlock drops it
+        return {"code": code, "fail": fail}
+
+    def clear_pin_latch(self):
+        self._latched = None
+        (self.store.root / PIN_LATCH).unlink(missing_ok=True)
+
+    def _set_latch(self, code, fail):
+        self._latched = {"code": code, "fail": fail, "pin_check": self._pin_check()}
+        try:
+            self.store.write_atomic(PIN_LATCH, json.dumps(self._latched).encode())
+        except OSError as e:
+            log.warning("PIN latch not saved (%s): it holds until the add-on restarts", type(e).__name__)
+        log.warning("PIN verify answered code %s (failed tries %s): camera verifies stopped", code, fail)
+
     async def unlock(self, session):
+        """Verify the PIN (10001/4 piid 1102). Returns the reply's code (2 = good) or None for an unknown shape.
+        Raises PinLocked on code 1 or 3, and from then on without sending, until the PIN changes or the latch is
+        cleared."""
+        state = self.pin_state
+        if state is not None:
+            raise PinLocked(f"camera PIN {'wrong' if state['code'] == replies.PIN_WRONG else 'locked'}: "
+                            "verifies stopped until the PIN changes or the latch is cleared")
+        if self._changing:
+            raise ClipFailed("a camera PIN change is in progress")
+        pending = self.pin_pending
+        if pending is not None:  # PLAN3 §2 step 7: settle an unfinished change before any verify with self.pin
+            if await self._settle(pending, session) == "latched":
+                raise PinLocked("camera PIN: neither the new nor the old PIN was accepted; verifies stopped")
+            return replies.PIN_OK
+        self.clear_pin_latch()
         code = hashlib.sha256(self.pin.encode()).hexdigest()  # §3: lowercase sha256 hex of the PIN, never logged
         result = await self._act(4, 1102, {"oldcode": code, "lazymode": 0, "session": session})
-        if _code(result) != 2:
-            # inferred: "a good PIN answers code 2" is unverified, so another code is logged, not fatal
-            log.info("PIN unlock answered code %.16r", _code(result))
+        reply = replies.pin_reply(result)
+        if reply is not None and reply[0] in (replies.PIN_WRONG, replies.PIN_LOCKED):
+            code, fail = reply
+            self._set_latch(code, fail)
+            raise PinLocked(f"camera PIN {'wrong' if code == replies.PIN_WRONG else 'locked'} (failed tries {fail})")
+        if reply is not None and reply[0] == replies.PIN_OK:
+            log.debug("PIN verify answered code 2")
+        else:
+            # unknown shape or code: logged and not fatal, as before B1 (working video is never broken)
+            log.info("PIN unlock answered code %.16r, reply shape %s", _code(result) if reply is None else reply[0],
+                     _shape(result))
+        return None if reply is None else reply[0]
+
+    # PIN change (PLAN3 §2). setup.json is the onboard file (D1); the PIN lives there, never in the add-on options.
+
+    def _setup(self):
+        data = self.store.read_json(SETUP_FILE)
+        if data is None and not (self.store.root / SETUP_FILE).exists():
+            return {}
+        if not isinstance(data, dict):
+            raise ClipFailed("setup.json cannot be read")
+        return data
+
+    def _save_setup(self, **changes):
+        """Merge changes into setup.json; a None value drops the key. One write, so PIN and pending move together."""
+        data = {**self._setup(), **changes}
+        self.store.write_atomic(SETUP_FILE, json.dumps({k: v for k, v in data.items() if v is not None}).encode())
+
+    @property
+    def pin_pending(self):
+        """The new PIN of an unsettled change, or None."""
+        try:
+            value = self._setup().get(PENDING)
+        except ClipFailed:
+            return None  # an unreadable setup.json must not stop video; onboard reports it
+        return value if isinstance(value, str) and NEW_PIN.fullmatch(value) else None
+
+    def reset_pin_latch(self):
+        """The setup page's "clear": verifies may be sent again (the next one may cost a try if the PIN is wrong)."""
+        self.clear_pin_latch()
+        log.info("PIN latch cleared by hand")
+
+    async def _verify(self, pin, session):
+        """One 1102 verify without lazymode (PLAN3 §2 step 3). Returns (code, fail) or None. Sends nothing while
+        latched; the callers latch on the answer (S0 audit: every 1102 goes through the latch)."""
+        if self.pin_state is not None:
+            raise PinLocked("camera PIN verifies are stopped until the latch is cleared")
+        result = await self._act(4, guard.PIN_VERIFY, {"oldcode": _wire(pin), "session": session})
+        reply = replies.pin_reply(result)
+        if reply is None:
+            log.info("PIN check reply shape %s", _shape(result))
+        return reply
+
+    async def _settle(self, new, session):
+        """PLAN3 §2 steps 5-6: verify the new PIN once, then the old one once. "changed" commits the new PIN,
+        "unchanged" keeps the old one, "latched" stops verifies (code 3 stops at once). Each drops the pending key.
+        When the robot answered neither verify, raises the call error and keeps the pending key."""
+        answers, error = [], None
+        for pin in dict.fromkeys((new, self.pin)):  # once each, even if they are the same
+            try:
+                reply = await self._verify(pin, session)
+            except CALL_ERRORS as e:
+                log.warning("PIN check failed: %s", type(e).__name__)
+                error = e
+                continue
+            answers.append(reply)
+            if reply is not None and reply[0] == replies.PIN_OK:
+                if pin == new:
+                    self.pin = new  # in memory first: if the file write fails, the next restart settles again
+                    self._save_setup(camera_pin=new, **{PENDING: None})
+                    log.info("camera PIN changed")
+                    return "changed"
+                self._save_setup(**{PENDING: None})
+                log.info("camera PIN change did not take: the old PIN still works")
+                return "unchanged"
+            if reply is not None and (reply[0] == replies.PIN_LOCKED or _near_lock(reply)):
+                break  # code 3, or a wrong answer with one try left before the lock: no further try
+        if not answers:
+            raise error
+        code, fail = next((r for r in reversed(answers) if r is not None), (None, None))
+        self._set_latch(code, fail)
+        self._save_setup(**{PENDING: None})
+        return "latched"
+
+    async def change_pin(self, new):
+        """PLAN3 §2 steps 3-6: verify the current PIN (must answer 2), store the new one as pending in setup.json,
+        send 1101 with a "pin" ticket, then settle. Returns "changed", "unchanged" or "latched".
+        Refuses before sending anything: ValueError (not 4 digits, or the same PIN), Busy (camera in use, a change
+        within 10 min, an unsettled change), PinLocked (latched), ClipFailed (setup.json unreadable)."""
+        if not (isinstance(new, str) and NEW_PIN.fullmatch(new)) or not self.pin or new == self.pin:
+            raise ValueError("the new PIN must be 4 digits and differ from the current one")
+        if self.running or self.viewers or self._changing:
+            raise Busy("the camera is in use; close the video first")
+        now = self._clock()
+        if self._last_change is not None and now - self._last_change < PIN_CHANGE_PERIOD:
+            raise Busy(f"one PIN change per {int(PIN_CHANGE_PERIOD // 60)} minutes; try again later")
+        if self.pin_state is not None:
+            raise PinLocked("camera PIN verifies are stopped; clear the latch first")
+        if self._setup().get(PENDING) is not None:
+            raise Busy("an earlier PIN change is not settled yet; open the video once to settle it")
+        self._changing, self._last_change = True, now
+        try:
+            session = new_session()
+            reply = await self._verify(self.pin, session)
+            if reply is not None and reply[0] in (replies.PIN_WRONG, replies.PIN_LOCKED):
+                self._set_latch(*reply)
+                raise PinLocked("the robot did not accept the current PIN; verifies stopped")
+            if reply is None or reply[0] != replies.PIN_OK:
+                raise ClipFailed("the robot did not confirm the current PIN; nothing changed")
+            self._save_setup(**{PENDING: new})
+            value = json.dumps({"oldcode": _wire(self.pin), "newcode": _wire(new), "session": session},
+                               separators=(",", ":"))
+            params = {"siid": SIID, "aiid": 4, "in": [{"piid": guard.PIN_CHANGE, "value": value}]}
+            ticket = guard.digest("action", params)
+            self.robot.guard.issue_edit("pin", ticket)
+            try:
+                result = await self.robot.call("action", params, CALL_TIMEOUT)
+                log.info("PIN change answered, reply shape %s", _shape(result))  # app expects out value 1 [unpinned]
+            except Denied:  # refused before it was sent: nothing to settle, no try spent
+                self.robot.guard.revoke("pin", ticket)
+                self._save_setup(**{PENDING: None})
+                raise
+            except (RobotOffline, RobotError, TimeoutError) as e:
+                log.warning("PIN change reply lost or refused (%s): checking both PINs", type(e).__name__)
+            return await self._settle(new, session)
+        finally:
+            self._changing = False
 
     async def _clip_op(self, operation, name, session):
         return await self._act(1, 4, {"operType": "aiReport", "operation": operation, "filename": name,
@@ -177,6 +399,8 @@ class Camera:
         """Start the clip loop unless it runs. Its own task: robot reconnects must not cancel it."""
         if self.viewers:
             raise Busy("real-time video is open")
+        if self._changing:
+            raise Busy("a camera PIN change is in progress")
         if not self.running:
             self._task = asyncio.get_running_loop().create_task(self._loop())
 
@@ -203,6 +427,8 @@ class Camera:
                 raise Busy("real-time video is open")
             if self._exclusive:
                 raise Busy("an audio operation is using the camera")
+            if self._changing:
+                raise Busy("a camera PIN change is in progress")
             self.viewers += 1
             if self.viewers > 1:
                 return self._rt[0]
@@ -297,19 +523,33 @@ class Camera:
             log.warning("real-time start failed: %s", e)
             return 502, {"error": "camera start failed"}, {}  # inferred: status for a failed open
 
+        closed = []
+
         async def close():
-            await asyncio.shield(self.close_viewer())  # always close, even when the response is cancelled
+            if not closed:  # once: a second close_viewer would release another viewer
+                closed.append(True)
+                await asyncio.shield(self.close_viewer())  # always close, even when the response is cancelled
         try:
-            status, reader, writer = await self._upstream()
-        except (OSError, TimeoutError, ValueError, IndexError, asyncio.IncompleteReadError,
-                asyncio.LimitOverrunError) as e:
+            for attempt in range(RT_ATTEMPTS):
+                try:
+                    status, reader, writer = await self._upstream()
+                except (OSError, TimeoutError, ValueError, IndexError, asyncio.IncompleteReadError,
+                        asyncio.LimitOverrunError) as e:
+                    await close()
+                    log.warning("hub not reachable: %s", type(e).__name__)
+                    return 502, {"error": "hub not reachable"}, {}
+                if status != 502 or attempt == RT_ATTEMPTS - 1:
+                    break
+                writer.close()  # 502 = the puller got no video: retry on the same open monitor
+                log.info("real-time video: no data on the first pull, retrying once")
+        except BaseException:  # live 06/12: a caller's timeout cancelled this wait and the viewer was never released
             await close()
-            log.warning("hub not reachable: %s", type(e).__name__)
-            return 502, {"error": "hub not reachable"}, {}
+            raise
         if status != 200:
             writer.close()
             await close()
-            return 502, {"error": f"hub answered {status}"}, {}
+            hint = " (the robot sends no live video during Do Not Disturb)" if status == 502 else ""  # live 06/12
+            return 502, {"error": f"hub answered {status}{hint}"}, {}
 
         async def read():
             try:
@@ -321,6 +561,21 @@ class Camera:
             writer.close()
             await close()
         return 200, httpd.Stream(read, close_all), {"Content-Type": "video/x-flv", "Cache-Control": "no-cache"}
+
+    async def pull_frame(self):
+        """First piece of the real-time stream (pre-flight video check, PHASE2 D5), or b"". Nothing is pulled while
+        someone views (Q15: two pulls at once are untested)."""
+        if self.viewers:
+            return b""
+        status, body, _ = await self._rt_response()
+        if status != 200:
+            return b""
+        try:
+            async for piece in body:
+                return piece
+            return b""
+        finally:
+            await body.aclose()
 
     def _reset(self):
         self.live.mkdir(parents=True, exist_ok=True)
@@ -352,6 +607,8 @@ class Camera:
                 try:
                     await self._clip(session, self._name())
                     fails = 0
+                except PinLocked:
+                    raise  # a latch ends the loop at once: no more rounds (S0 report)
                 except (ClipFailed, OSError, ValueError, *CALL_ERRORS) as e:
                     self.error = str(e)[:200]
                     log.warning("clip failed: %s", self.error)
@@ -490,3 +747,68 @@ class Camera:
             # inferred: 503 while no segment exists yet; the player retries
             return 503, {"error": self.error or "no segment yet"}, {}
         return 200, self.playlist(), {"Content-Type": "application/vnd.apple.mpegurl"}
+
+
+class FillLight:
+    """Fill-light brightness in live video (PLAN3 slice D; camera.md: action 10001/3 piid 9, value JSON
+    {"value": "40".."100" | "101" = auto} with the monitor session merged in, as every 10001 action of the app).
+    It needs an open monitor session: Tasshack offers the number and the auto switch only while
+    stream_session is set (types.py:2096-2099, 2287-2288) and sends that session (device.py:3766-3783, 6171-6182),
+    and guard R20 denies a null session. So both entities are available only while a real-time viewer is open, and
+    the session sent is that viewer's. The auto switch mirrors the app's toggle: on = "101", off = "40".
+    Entities: number `video_fill_light` (40-100 %), switch `video_fill_light_auto`; both exist once 10001.9 was read.
+
+    Slice W wiring: providers = [..., camera_mod.FillLight(camera)]   (the Camera instance of __main__)"""
+    name = "fill_light"
+    poll = (FILL,)
+    send_commands = {}
+    routes = {}
+
+    def __init__(self, cam):
+        self.camera = cam
+        self.commands = {"number/video_fill_light": self._on_number, "switch/video_fill_light_auto": self._on_auto}
+
+    def _session(self):
+        rt = self.camera._rt
+        return rt[0] if self.camera.viewers and rt is not None else None
+
+    def configs(self, ctx):
+        if ctx.value(*FILL) is None:
+            return
+        yield "number", "video_fill_light", {"name": "Video Fill Light", "icon": "mdi:brightness-percent",
+                                             "min": FILL_MIN, "max": FILL_MAX, "step": 1, "mode": "slider",
+                                             "unit_of_measurement": "%", "entity_category": "config"}
+        yield "switch", "video_fill_light_auto", {"name": "Video Fill Light Auto", "icon": "mdi:brightness-auto",
+                                                  "entity_category": "config"}
+
+    def states(self, ctx):
+        value, live = ctx.value(*FILL), self._session() is not None
+        level = int(value) if isinstance(value, str) and value.isdigit() and len(value) <= 3 else None
+        manual = level is not None and FILL_MIN <= level <= FILL_MAX
+        return {"video_fill_light": (str(level) if manual else None, None, live and manual),
+                "video_fill_light_auto": ("ON" if value == FILL_AUTO else "OFF", {"value": value}, live)}
+
+    async def _on_number(self, ctx, payload):
+        try:
+            f = float(payload.decode("ascii"))
+        except (UnicodeDecodeError, ValueError):
+            return
+        if f.is_integer() and FILL_MIN <= f <= FILL_MAX:
+            await self._send(ctx, str(int(f)))
+
+    async def _on_auto(self, ctx, payload):
+        value = {b"ON": FILL_AUTO, b"OFF": str(FILL_MIN)}.get(payload)
+        if value is not None:
+            await self._send(ctx, value)
+
+    async def _send(self, ctx, value):
+        session = self._session()
+        if session is None:
+            log.info("fill light refused: no real-time viewer open")
+            return
+        body = json.dumps({"session": session, "value": value}, separators=(",", ":"))
+        result = await ctx.call("action", {"siid": SIID, "aiid": 3, "in": [{"piid": FILL[1], "value": body}]},
+                                key="video_fill_light")
+        if _code(result) != 0:
+            log.info("fill light answered code %.16r", _code(result))
+        await ctx.call("get_properties", [{"siid": FILL[0], "piid": FILL[1]}])  # an action gets no seam re-read

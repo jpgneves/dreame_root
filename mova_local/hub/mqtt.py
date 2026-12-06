@@ -19,21 +19,59 @@ log = logging.getLogger(__name__)
 
 CONNECT_TIMEOUT = 10.0  # inferred: same as the robot broker
 KEEPALIVE_FACTOR = 1.5  # MQTT 3.1.1 §3.1.2.10
-# inferred: XP2P<base64>%<sdk version> (VIDEO §5.4); it becomes an argument of rt_pull, so it is checked (R5)
+# inferred: XP2P<base64>%<sdk version> (VIDEO §5.4); it becomes an argument of the puller, so it is checked (R5)
 XP2P_INFO = re.compile(r"XP2P[A-Za-z0-9+/=]{1,4000}%[A-Za-z0-9._-]{1,32}")
 METHOD = re.compile(r"[A-Za-z0-9_]{1,64}")  # inferred: method names echoed back in <m>_reply
 MAX_DEPTH = 8  # inferred: how deep a report is searched for the xp2p value
+SELFTEST_TIMEOUT = 5.0  # inferred: a loopback handshake takes milliseconds; a hang counts as a failure
 
 
-def psk_context(identity, key):
-    """TLS 1.2 PSK server context (PSK-AES128-CBC-SHA among the ciphers). Needs Python 3.13+."""
+def psk_context(identity, key, hint=None):
+    """TLS 1.2 PSK server context (PSK-AES128-CBC-SHA among the ciphers). Needs Python 3.13+.
+    hint: the PSK identity hint sent to clients (the working setup sends `tx`; whether the robot needs it: Q3)."""
     if not hasattr(ssl.SSLContext, "set_psk_server_callback"):
         raise RuntimeError("the hub needs Python 3.13 or newer (TLS-PSK support in the ssl module)")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
     ctx.set_ciphers("PSK")
-    ctx.set_psk_server_callback(lambda ident: key if ident == identity else b"")  # empty PSK = refused
+    # empty PSK = refused
+    ctx.set_psk_server_callback(lambda ident: key if ident == identity else b"", identity_hint=hint or None)
     return ctx
+
+
+async def _psk_try(port, identity, key, hints):
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    c.check_hostname, c.verify_mode = False, ssl.CERT_NONE  # PSK: no certificate
+    c.maximum_version = ssl.TLSVersion.TLSv1_2
+    c.set_ciphers("PSK-AES128-CBC-SHA")  # the cipher the robot's SDK needs (VIDEO §5.4)
+    c.set_psk_client_callback(lambda hint: hints.append(hint) or (identity, key))
+    try:
+        _, w = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port, ssl=c), SELFTEST_TIMEOUT)
+    except (ssl.SSLError, OSError, TimeoutError):
+        return False
+    w.close()
+    return True
+
+
+async def psk_selftest(ctx, identity, key, hint=None):
+    """PHASE2 §C2: a loopback client with the right key must connect and one with a wrong key must be refused.
+    Returns None when both hold, else one line naming what failed (never a key or an id)."""
+    srv = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0, ssl=ctx,
+                                     ssl_handshake_timeout=SELFTEST_TIMEOUT)
+    port, hints = srv.sockets[0].getsockname()[1], []
+    try:
+        right = await _psk_try(port, identity, key, hints)
+        wrong = await _psk_try(port, identity, bytes(b ^ 0xFF for b in key), [])
+    finally:
+        srv.close()
+        await srv.wait_closed()
+    if not right:
+        return "the right key was refused"
+    if wrong:
+        return "a wrong key was accepted"
+    if hints != [hint or None]:
+        return "the identity hint was not sent"
+    return None
 
 
 def find_xp2p(obj, depth=0):

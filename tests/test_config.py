@@ -7,10 +7,10 @@ import pytest
 from mova_local.config import ConfigError, load
 
 REQUIRED = {"advertise_host": "203.0.113.10", "tls_cert_file": "/ssl/placeholder/chain.pem",
-            "tls_key_file": "/ssl/placeholder/key.pem"}
+            "tls_key_file": "/ssl/placeholder/key.pem"}  # PHASE2 D1: optional now, kept as the usual set
 OPTIONAL_STRINGS = ["device_id", "device_uid", "mac", "device_ip", "mqtt_host", "mqtt_username",
                     "mqtt_password", "camera_pin", "rt_url", "tx_product_key", "tx_device_name",
-                    "tx_device_secret"]
+                    "tx_device_secret", "advertise_host", "tls_cert_file", "tls_key_file", "hub_passthrough"]
 
 
 def write(tmp_path, options):
@@ -30,7 +30,7 @@ def test_defaults_with_only_required(tmp_path):
     assert cfg.web_port == 8099
     assert cfg.mqtt_port == 1883
     assert cfg.discovery_prefix == "homeassistant"
-    assert cfg.discovery_set == "extras"
+    assert cfg.discovery_set == "all"
     assert cfg.synthetic_iframe is False
     assert cfg.select_saved_map_before_room_clean is False
     assert cfg.obstacle_photos is True
@@ -51,18 +51,33 @@ def test_dropped_options_absent(tmp_path):
     assert not hasattr(cfg, "upload_scheme")
 
 
-@pytest.mark.parametrize("missing", sorted(REQUIRED))
-def test_required_missing(tmp_path, missing):
-    opts = dict(REQUIRED)
-    del opts[missing]
-    with pytest.raises(ConfigError):
-        load(write(tmp_path, opts))
+def test_d1_first_start_without_options(tmp_path):
+    """PHASE2 D1: advertise_host and the TLS files are optional; empty means setup mode (slice W)."""
+    cfg = load(write(tmp_path, {}))
+    assert (cfg.advertise_host, cfg.tls_cert_file, cfg.tls_key_file) == ("", "", "")
 
 
-@pytest.mark.parametrize("missing", sorted(REQUIRED))
-def test_required_empty(tmp_path, missing):
+def test_phase2_options_defaults(tmp_path):
+    cfg = load(write(tmp_path, REQUIRED))
+    assert cfg.integration_api is False  # C3: new users never install the integration
+    assert cfg.hub is False and cfg.hub_passthrough == "" and cfg.dns == "off"
+
+
+def test_phase3_options_defaults(tmp_path):
+    assert load(write(tmp_path, REQUIRED)).camera_pin_change is False  # PLAN3 §2: off until T5
+    assert load(write(tmp_path, {**REQUIRED, "camera_pin_change": True})).camera_pin_change is True
+
+
+@pytest.mark.parametrize("value", ["198.51.100.4:8884", "mqtt-addon.local:1", "h:65535"])
+def test_hub_passthrough_host_port(tmp_path, value):
+    assert load(write(tmp_path, {**REQUIRED, "hub_passthrough": value})).hub_passthrough == value
+
+
+@pytest.mark.parametrize("value", ["198.51.100.4", ":8884", "h:0", "h:65536", "h:x", "h:88 84", "a b:1",
+                                   "http://h:1", "h:1/x"])
+def test_hub_passthrough_bad(tmp_path, value):
     with pytest.raises(ConfigError):
-        load(write(tmp_path, {**REQUIRED, missing: ""}))
+        load(write(tmp_path, {**REQUIRED, "hub_passthrough": value}))
 
 
 @pytest.mark.parametrize("bad", [
@@ -71,7 +86,8 @@ def test_required_empty(tmp_path, missing):
     {"discovery_set": "everything"}, {"log_level": "trace"},
     {"device_id": "unknown"}, {"device_id": 1000000001}, {"device_id": "10/1"},
     {"region": "e/u"}, {"device_model": "a+b"}, {"device_uid": "#"},
-    {"camera_pin": 1234}, {"device_name": ""}, {"advertise_host": None},
+    {"camera_pin": 1234}, {"device_name": ""}, {"advertise_host": 5},
+    {"integration_api": "false"}, {"hub": 1}, {"camera_pin_change": "true"}, {"dns": "yes"}, {"dns": False}, {"hub_passthrough": 5},
 ])
 def test_bad_types(tmp_path, bad):
     with pytest.raises(ConfigError):

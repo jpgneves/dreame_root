@@ -1,0 +1,587 @@
+"""Add-on entry point: python -m mova_local [options.json] [data dir].
+
+Slice W of PHASE2 (§E W): setup mode, the providers, the embedded hub and DNS, the C3 binds, the setup routes.
+
+Setup mode (D1): with no TLS files (option or /data/setup.json) only the web port, the pre-flight checks and (dns: on)
+the DNS responder run; nothing robot-facing listens. The Broker and Robot objects exist but do not listen.
+
+Listeners (C3), host network. `host` given (tests) binds every listener there instead:
+    robot MQTT 19974 all | uploads 19980 advertise_host | API 13267 advertise_host, only with integration_api
+    web 8099 loopback + the Supervisor network address when this host has it [inferred, Q6]
+    hub 8883 all, STUN advertise_host, hub HTTP 127.0.0.1:18080 (hub.start_embedded) | DNS 53/udp advertise_host
+
+Setup routes (peer class "ingress", provider SetupRoutes):
+    GET  /api/setup/preflight   {"ok": true, "checks": [Result.as_dict(), ...]} of the last preflight.run_all, run again on request at most
+                                every PREFLIGHT_PERIOD s. Port results of the listeners this process holds come from
+                                the check made before they bound (a re-check would read "in_use").
+    POST /api/setup/restart     {} -> 200 {"ok": true, "restarting": true}; the Supervisor restarts this add-on a moment
+                                after the answer went out. 503 without SUPERVISOR_TOKEN.
+    POST /api/map/request       {} -> 6/1 through ctx.call, docked too (the built-in request_map skips docked); the
+                                reply's I-frame (extras._iframe) becomes forward.live and ctx.map. 502 without one.
+"""
+import asyncio
+import dataclasses
+import functools
+import ipaddress
+import json
+import logging
+import math
+import os
+import signal
+import socket
+import sys
+import time
+from types import SimpleNamespace
+
+from . import cloud_api, config, dnsd, extras, hass_ws, httpd, hub, mapdata, mapvault, preflight, provider, say
+from . import cruise, gallery, mapedit, onboard, rooms, settings, shortcuts, station, tasks, teasepet
+from . import mqtt_codec as m
+from . import uploads, voices, web
+from .ui import map as map_page
+from .ui import setup as setup_page
+from .broker import Broker, tls_context
+from .camera import Camera, FillLight
+from .commands import MAP_EDIT, MAP_PERIOD, MAP_REQUEST, REQUEST_MAP, RateLimited
+from .discovery import BASE, HA_WS, Discovery, slug
+from .forward import Forward
+from .guard import DEBUG, Guard
+from .robot import Robot
+from .store import Store
+
+log = logging.getLogger(__name__)
+
+SUPERVISOR = "http://supervisor"  # Supervisor REST API (hassio_api); tests point it at a fake
+SUPERVISOR_TIMEOUT = 10.0
+RESTART_DELAY = 0.5  # s: the answer goes out before the Supervisor stops this process
+PREFLIGHT_PERIOD = 10.0
+EDIT_REFRESH_DELAY = 2.0  # [inferred]: s after a 6/2 reply, so the frame asked for shows the edit
+_HUB_DEFAULTS = {f.name: f.default for f in dataclasses.fields(hub.HubConfig) if f.default is not dataclasses.MISSING}
+HUB_PORTS = ((_HUB_DEFAULTS["mqtt_port"], "tcp"), (_HUB_DEFAULTS["stun_port"], "udp"), (_HUB_DEFAULTS["flv_port"], "tcp"))
+HUB_RT_URL = f"http://127.0.0.1:{_HUB_DEFAULTS['flv_port']}/live.flv"  # H1: rt_url default with the built-in hub
+# DNS names (PROTOCOL §1, VIDEO §5.3). The robot's MQTT shard is the documented default [unverified]: the built-in
+# DNS log (seen()) shows the name a robot really asks for.
+ROBOT_SHARD = "20000"
+STUN_NAMES = ("stun.iotcloud.tencentiotcloud.com", "stun.iotcloud.tencentdevices.com", "iot-stun.tencentiotcloud.com")
+GATEWAY_NAME = "ap-singapore.gateway.iotvideo.tencentcs.com"
+
+
+def binds(cfg, host):
+    """Bind address per listener (C3). host given: everything binds there (tests)."""
+    if host is not None:
+        return dict.fromkeys(("broker", "api", "uploads", "web", "hub_mqtt", "dns"), host)
+    adv = cfg.advertise_host or None
+    supervisor = [web.SUPERVISOR_GATEWAY] if preflight.is_local(web.SUPERVISOR_GATEWAY) else []
+    return {"broker": None, "api": adv, "uploads": adv, "web": ["127.0.0.1", *supervisor], "hub_mqtt": None,
+            "dns": adv}
+
+
+def dns_names(cfg):
+    names = [f"{ROBOT_SHARD}.mt.{cfg.region}.iot.mova-tech.com"]
+    if cfg.integration_api:
+        names.append(f"{cfg.region}.iot.mova-tech.com")
+    if cfg.hub and cfg.tx_product_key:
+        names += [f"{cfg.tx_product_key.lower()}.ap-bangkok.iothub.tencentdevices.com", *STUN_NAMES, GATEWAY_NAME]
+    return names
+
+
+def port_list(cfg, setup_mode):
+    """(port, proto, bind host) of the listeners this start will open (D5 ports check); port 0 = any, left out."""
+    adv = cfg.advertise_host
+    out = [(cfg.web_port, "tcp", "127.0.0.1")]
+    if not setup_mode:
+        out += [(cfg.broker_port, "tcp", ""), (cfg.upload_http_port, "tcp", adv)]
+        if cfg.integration_api:
+            out.append((cfg.api_port, "tcp", adv))
+        if cfg.hub:
+            out += [(HUB_PORTS[0][0], "tcp", ""), (HUB_PORTS[1][0], "udp", adv), (HUB_PORTS[2][0], "tcp", "127.0.0.1")]
+    if cfg.dns == "on":
+        out.append((53, "udp", adv))
+    return [p for p in out if p[0]]
+
+
+# ---------------------------------------------------------------- Supervisor
+
+def _token():
+    token = os.environ.get("SUPERVISOR_TOKEN", "")
+    return token if say.TOKEN.fullmatch(token) else None
+
+
+async def supervisor_get(path):
+    """data of a Supervisor GET, or None (no token, error, not 200). Never logs the token or the body."""
+    token = _token()
+    if token is None:
+        return None
+    try:
+        status, body = await asyncio.wait_for(
+            say.fetch("GET", SUPERVISOR + path, b"", {"Authorization": f"Bearer {token}"}), SUPERVISOR_TIMEOUT)
+        data = json.loads(body).get("data") if status == 200 else None
+    except (*say.ERRORS, TimeoutError, AttributeError) as e:
+        log.warning("Supervisor %s failed: %s", path, type(e).__name__)
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _resolves(host):
+    try:
+        socket.getaddrinfo(host, None)
+        return True
+    except (OSError, UnicodeError):
+        return False
+
+
+def mqtt_from_supervisor(cfg, svc, resolves=_resolves):
+    """Empty mqtt_host: HA's broker from the Supervisor's mqtt service (services: mqtt:want), else cfg unchanged.
+    A name this host-network container cannot resolve becomes 127.0.0.1: the broker add-on publishes its port on
+    the host [inferred: Mosquitto's default port mapping]. The setup page's MQTT check shows whether it connects."""
+    if cfg.mqtt_host or not isinstance(svc, dict) or not isinstance(svc.get("host"), str) or not svc["host"]:
+        return cfg
+    if svc.get("ssl") is True:  # the discovery client speaks plain MQTT only
+        log.warning("Home Assistant's broker needs TLS: set mqtt_host to a plain MQTT listener")
+        return cfg
+    port = svc.get("port") if type(svc.get("port")) is int else cfg.mqtt_port
+    host = svc["host"] if resolves(svc["host"]) else "127.0.0.1"
+    user, password = svc.get("username"), svc.get("password")
+    log.info("mqtt_host not set: using Home Assistant's broker %s:%d from the Supervisor", host, port)
+    return dataclasses.replace(cfg, mqtt_host=host, mqtt_port=port, mqtt_username=user if isinstance(user, str) else "",
+                               mqtt_password=password if isinstance(password, str) else "")
+
+
+def primary_ipv4(info):
+    """The first IPv4 of the primary interface in a Supervisor /network/info answer [inferred shape], or None."""
+    for iface in info.get("interfaces") or []:
+        if isinstance(iface, dict) and iface.get("primary"):
+            for addr in ((iface.get("ipv4") or {}).get("address") or []):
+                try:
+                    return str(ipaddress.IPv4Interface(str(addr)).ip)
+                except ValueError:
+                    continue
+    return None
+
+
+async def find_advertise_host():
+    """D1: Supervisor network info first, else the default-route address. Shown on the page for confirmation."""
+    info = await supervisor_get("/network/info")
+    return (primary_ipv4(info) if info else None) or preflight.discover_advertise_host() or ""
+
+
+# ---------------------------------------------------------------- map model (F5, F6, F7)
+
+def map_model(old, frame):
+    """ctx.map after one live frame: an I-frame replaces the model; another frame type updates only what it carries.
+    shortcut: a P-frame tail is taken as "the keys that changed" [inferred]; replace if live shows full tails."""
+    new = mapdata.from_frame(frame)
+    if old is None or frame.frame_type == ord("I"):
+        return new
+    out = dict(old, map_id=new["map_id"])
+    for key, value in new.items():
+        if key == "raw":
+            out[key] = {**(old.get("raw") or {}), **(value or {})}
+        elif key == "rooms":
+            out[key] = value or old[key]
+        elif key == "sequence":
+            out[key] = value if value.get("form") is not None else old[key]
+        elif isinstance(value, dict) and isinstance(old.get(key), dict):
+            out[key] = {**old[key], **{k: v for k, v in value.items() if v is not None}}
+        elif value is not None:
+            out[key] = value
+    return out
+
+
+class MapContext(provider.Context):
+    """provider.Context plus the map refresh after a 6/2 edit reply (F6 overlay, F5 next edit): on_map_edit() is
+    called (sync) after every 6/2 call that answered code 0."""
+    on_map_edit = staticmethod(lambda: None)
+
+    async def call(self, method, params, key=None, period=1.0):
+        result = await super().call(method, params, key, period)
+        if method == "action" and isinstance(params, dict) and (params.get("siid"), params.get("aiid")) == MAP_EDIT \
+                and isinstance(result, dict) and result.get("code", 0) == 0:
+            self.on_map_edit()
+        return result
+
+
+async def request_frame(app, key):
+    """One 6/1 through ctx.call, docked too (the built-in request_map skips docked, ENTITIES §6.4); the reply's
+    I-frame (extras._iframe: out piid 1, or the upload named by piid 3) becomes forward.live and ctx.map."""
+    started = time.time()
+    result = await app.ctx.call("action", {"siid": REQUEST_MAP[0], "aiid": REQUEST_MAP[1], "in": [
+        {"piid": 2, "value": MAP_REQUEST}]}, key=key, period=MAP_PERIOD)
+    frame = await app.extras._iframe(result, started)
+    if frame is not None:
+        app.take_frame(frame)
+    return frame
+
+
+# ---------------------------------------------------------------- preflight adapters (O1)
+
+class BrokerStats:
+    """preflight.BrokerStats over the S0 counters, filtered to the robot's peer: device_ip when pinned, else the peer
+    of the first robot CONNECT, else every peer (only the robot dials 19974 while integration_api is off)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    def _rows(self):
+        counters = self.app.broker.peer_counters()
+        ip = self.app.cfg.device_ip or self.app.robot_peer
+        return [counters.get(ip, {})] if ip else list(counters.values())
+
+    @property
+    def tcp_accepted(self):
+        return sum(r.get("tcp_accepted", 0) for r in self._rows())
+
+    @property
+    def tls_failed(self):
+        return sum(r.get("tls_failed", 0) for r in self._rows())
+
+    @property
+    def robot_connected(self):
+        return self.app.broker.robot_online
+
+
+class HubCheck:
+    """preflight.HubStatus over the embedded hub."""
+
+    def __init__(self, app):
+        self.app = app
+
+    @property
+    def psk_self_test(self):
+        status = self.app.hub.status
+        if "self-test" in status.line:
+            return False
+        return None if "invalid hub option" in status.line else True  # the parts bind only after the self-test
+
+    @property
+    def connect_age(self):
+        # shortcut: 0 while an SDK session is open, the hub keeps no CONNECT time; add one to TxBroker if needed
+        broker = self.app.hub.broker
+        return 0.0 if broker is not None and any(s.client_id for s in broker._sessions) else None
+
+    @property
+    def xp2p_age(self):
+        return self.app.hub.broker.age() if self.app.hub.broker is not None else None
+
+    async def pull_frame(self):
+        return await self.app.camera.pull_frame()
+
+
+def mqtt_probe(cfg):
+    """preflight mqtt_probe for HA's broker, or None when none is configured."""
+    if not cfg.mqtt_host:
+        return None
+
+    async def probe():
+        r, w = await asyncio.wait_for(asyncio.open_connection(cfg.mqtt_host, cfg.mqtt_port), 5.0)
+        try:
+            w.write(m.build_connect(f"{BASE}_preflight", cfg.mqtt_username or None, cfg.mqtt_password or None, 10))
+            buf, packets = b"", []
+            while not packets:
+                data = await asyncio.wait_for(r.read(4096), 5.0)
+                if not data:
+                    raise ConnectionResetError("closed before CONNACK")
+                packets, buf = m.parse(buf + data)
+            code = packets[0].return_code if isinstance(packets[0], m.Connack) else 255
+            if code == 0:
+                w.write(m.build_publish(f"{BASE}/preflight", b"ok") + m.build_disconnect())
+                await w.drain()
+            return code
+        finally:
+            w.close()
+    return probe
+
+
+def entity_owner(cfg, did):
+    """preflight entity_owner (E13): None when sensor.<P>_state is free or ours, else the holding platform."""
+    async def owner():
+        token = _token()
+        if token is None:
+            raise LookupError("no Supervisor token")
+        msg = await hass_ws.call(HA_WS, token, {"type": "config/entity_registry/get",
+                                                "entity_id": f"sensor.{slug(cfg.device_name)}_state"})
+        entry, error = msg.get("result"), msg.get("error")
+        if msg.get("success") is True and isinstance(entry, dict):
+            ours = entry.get("platform") == "mqtt" and entry.get("unique_id") == f"{BASE}_{did}_state"
+            return None if ours else str(entry.get("platform") or "unknown")
+        if msg.get("success") is False and isinstance(error, dict) and error.get("code") == "not_found":
+            return None
+        raise LookupError("no usable answer")
+    return owner
+
+
+async def run_preflight(app):
+    """(preflight.Context, [Result.as_dict()]) for the page."""
+    cfg = app.cfg
+    ctx = preflight.Context(
+        advertise_host=cfg.advertise_host, ports=[p for p in app.ports if (p[0], p[1]) not in app.held],
+        dns_names=dns_names(cfg), cert_file=cfg.tls_cert_file, key_file=cfg.tls_key_file,
+        broker_stats=None if app.setup_mode else BrokerStats(app), mqtt_probe=mqtt_probe(cfg),
+        entity_owner=entity_owner(cfg, app.broker.did), hub=HubCheck(app) if app.hub is not None else None)
+    busy = app.camera.viewers > 0
+    results = await preflight.run_all(ctx)
+    held = [r for r in app.port_results if (r.detail.get("port"), r.detail.get("proto")) in app.held]
+    i = next((k for k, r in enumerate(results) if r.id == "advertise_host"), len(results))
+    results[i:i] = held
+    out = [r.as_dict() for r in results]
+    if busy:  # Q15: no frame was pulled while someone watches; keep the last video result instead
+        last = {r["id"]: r for r in app.setup_routes.results}
+        out = [last.get("video", r) if r["id"] == "video" else r for r in out if r["id"] != "video" or "video" in last]
+    return ctx, out
+
+
+class SetupRoutes:
+    name = "setup"
+    poll = ()
+    commands = {}
+    send_commands = {}
+
+    def __init__(self, app):
+        self.app, self.results, self.at = app, [], -math.inf
+        self._lock = asyncio.Lock()
+        self._tasks = set()
+        self.routes = {("GET", "/api/setup/preflight"): (self._preflight, "ingress"),
+                       ("POST", "/api/setup/restart"): (self._restart, "ingress"),
+                       ("POST", "/api/map/request"): (self._map_request, "ingress")}
+
+    def configs(self, ctx):
+        return ()
+
+    def states(self, ctx):
+        return {}
+
+    async def _preflight(self, ctx, req, body):
+        async with self._lock:
+            loop = asyncio.get_running_loop()
+            if loop.time() - self.at >= PREFLIGHT_PERIOD:
+                _, self.results = await run_preflight(self.app)
+                self.at = loop.time()
+        return 200, {"ok": True, "checks": self.results, "dns_names": dns_names(self.app.cfg)}, {}
+
+    async def _map_request(self, ctx, req, body):
+        if body:
+            return 400, {"ok": False, "error": "send {}"}, {}
+        frame = await request_frame(self.app, ("map_request",))
+        if frame is None:
+            return 502, {"ok": False, "error": "the robot sent no map frame"}, {}
+        return 200, {"ok": True, "map_id": frame.map_id, "frame_id": frame.frame_id}, {}
+
+    async def _restart(self, ctx, req, body):
+        if body:
+            return 400, {"ok": False, "error": "send {}"}, {}
+        token = _token()
+        if token is None:
+            return 503, {"ok": False, "error": "no Supervisor token: restart the add-on from its page"}, {}
+
+        async def later():
+            await asyncio.sleep(RESTART_DELAY)
+            try:
+                status, _ = await asyncio.wait_for(say.fetch(
+                    "POST", SUPERVISOR + "/addons/self/restart", b"", {"Authorization": f"Bearer {token}"}),
+                    SUPERVISOR_TIMEOUT)
+                log.info("restart asked of the Supervisor: %d", status)
+            except (*say.ERRORS, TimeoutError) as e:
+                log.warning("restart through the Supervisor failed: %s", type(e).__name__)
+        task = asyncio.get_running_loop().create_task(later())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        log.info("add-on restart requested from the setup page")
+        return 200, {"ok": True, "restarting": True}, {}
+
+
+# ---------------------------------------------------------------- hub and DNS
+
+async def start_hub(cfg, bind):
+    """hub.start_embedded with the add-on options; never raises (a bad option shows as a failed status)."""
+    try:
+        secret = hub.decode_secret(cfg.tx_device_secret)
+    except hub.HubConfigError:
+        secret = b""  # start_embedded then fails by name ("secret"), never by value
+    hcfg = hub.HubConfig(product_key=cfg.tx_product_key, device_name=cfg.tx_device_name, device_secret_file="",
+                         stun_ips=[cfg.advertise_host], device_ip=cfg.device_ip, passthrough=cfg.hub_passthrough,
+                         log_level=cfg.log_level)
+    return await hub.start_embedded(hcfg, secret, mqtt_host=bind)
+
+
+async def _restart_hub(app, ip, bind):
+    """H1: the hub reads device_ip once; the first robot CONNECT gives it, so the hub starts again with it."""
+    await app.hub.stop()
+    app.hub = await start_hub(dataclasses.replace(app.cfg, device_ip=ip), bind)
+
+
+async def start_dns(cfg, names, bind):
+    try:
+        return await dnsd.start(names, cfg.advertise_host, bind), None
+    except (OSError, ValueError) as e:  # port 53 taken, or no IPv4 advertise_host: the add-on stays up
+        log.error("built-in DNS not started: %s", type(e).__name__)
+        return None, type(e).__name__
+
+
+# ---------------------------------------------------------------- start and stop
+
+async def start(cfg, root, host=None):
+    """Build and start every listener. Returns a namespace of the parts. host: bind everything there (tests)."""
+    store = Store(root)
+    options = cfg  # raw add-on options: onboard tells an option apart from a setup.json value
+    cfg = onboard.apply(options, store)
+    setup_mode = not (cfg.tls_cert_file and cfg.tls_key_file)
+    tls = None if setup_mode else tls_context(cfg.tls_cert_file, cfg.tls_key_file)  # raises before anything listens
+    if not cfg.advertise_host:
+        cfg = dataclasses.replace(cfg, advertise_host=await find_advertise_host())
+        log.info("advertise_host not set: using %s (confirm it on the setup page)", cfg.advertise_host or "none")
+    if not cfg.mqtt_host:
+        cfg = await asyncio.to_thread(mqtt_from_supervisor, cfg, await supervisor_get("/services/mqtt"))
+    if cfg.hub and not cfg.rt_url:
+        cfg = dataclasses.replace(cfg, rt_url=HUB_RT_URL)
+    if cfg.ledger_import_file:  # before anything listens, so no 4/6 can precede it (R3)
+        added = store.ledger_import(cfg.ledger_import_file)
+        log.info("ledger import: %d new paths", added)
+    where = binds(cfg, host)
+    app = SimpleNamespace(cfg=cfg, store=store, setup_mode=setup_mode, hub=None, dns=None, dns_error=None,
+                          api_server=None, uploads=None, uploads_handler=None, discovery=None, robot_peer=None,
+                          held=set(), tasks=set())
+    app.ports = port_list(cfg, setup_mode)
+    app.port_results = await preflight.check_ports(app.ports)  # O1: before our own listeners hold them
+
+    did = cfg.device_id or store.did()  # R7: configured, else persisted on first sight
+    app.broker = broker = Broker(did, cfg.device_ip, learn_did=None if cfg.device_id else store.set_did,
+                                 integration_api=cfg.integration_api)
+    app.guard = guard = Guard(store, advertise_host=cfg.advertise_host, upload_port=cfg.upload_http_port)
+    app.robot = robot = Robot(broker, guard, cfg)
+    app.camera = camera = Camera(robot, store, cfg.camera_pin, cfg.rt_url)  # checks rt_url before anything listens
+    app.forward = forward = Forward(broker, store, cfg.device_uid, cfg.device_model, cfg.region)
+    robot.on_properties(forward.push_properties)
+    robot.on_event(store.append_event)  # the one place events are persisted (HA-INTEGRATION §6)
+    vault = mapvault.Vault(store)
+    app.setup_routes = SetupRoutes(app)
+    sel = functools.partial(rooms.selected_map_id, forward.saved_map_file)  # selected map id (PLAN3 slice B)
+    edit = mapedit.MapEdit(guard, store, vault, forward.saved_map_file, lambda: forward.live, cfg.advertise_host,
+                           cfg.upload_http_port, destructive_enabled=cfg.map_destructive)
+    providers = [
+        tasks.Tasks(),
+        station.Station(robot),  # before settings: on a shared suffix the first provider wins (provider.py)
+        settings.Settings(),
+        gallery.Gallery(store, forward.saved_map_file, cfg.obstacle_photos),
+        rooms.Rooms(store, sel, functools.partial(rooms.selected_model, forward.saved_map_file)),  # nsm: map id, /9
+        edit,
+        onboard.Onboard(store, options, camera=camera),  # the camera PIN routes (PLAN3 slice D)
+        app.setup_routes,
+        setup_page.SetupPage(),  # O4: "/", "/setup", "/setup.css", "/setup.js" (ingress)
+        map_page.MapPage(forward.saved_map_file, lambda: forward.live, lambda: edit.destructive_enabled),  # F8
+        shortcuts.Shortcuts(guard, store, sel, functools.partial(rooms.selected_model, forward.saved_map_file)),  # PLAN3: shortcut edits (4/8), cruise schedules (8.5)
+        cruise.Cruise(sel),
+        FillLight(camera),  # PLAN3: fill light (10001/3), tease-pet sounds (7/2)
+        teasepet.TeasePet(),
+    ]
+    robot.providers = tuple(providers)
+    app.ctx = ctx = MapContext(robot, providers)
+    app.api = cloud_api.CloudApi(cfg, broker, robot, forward, store)
+
+    last = [None]
+
+    def take_frame(frame):
+        """A new live frame: forward.live and ctx.map (F5, F6, F7 read them)."""
+        forward.live = last[0] = frame
+        try:
+            ctx.map = map_model(ctx.map, frame)
+        except Exception as e:  # robot data: a frame the model cannot read must not stop the broker
+            log.warning("map model not updated: %s", type(e).__name__)
+    app.take_frame = take_frame
+
+    async def refresh_after_edit():
+        await asyncio.sleep(EDIT_REFRESH_DELAY)
+        try:
+            await request_frame(app, ("map_refresh",))  # own rate key: the page's button is not answered 429
+        except (RateLimited, *web.ROBOT_ERRORS) as e:
+            log.info("map refresh after an edit: %s", type(e).__name__)
+
+    def on_map_edit():
+        task = asyncio.get_running_loop().create_task(refresh_after_edit())
+        app.tasks.add(task)
+        task.add_done_callback(app.tasks.discard)
+    ctx.on_map_edit = on_map_edit
+
+    def on_publish(topic, payload):  # registered after Forward's: forward.live is this push's frame
+        if forward.live is not None and forward.live is not last[0]:
+            take_frame(forward.live)
+    broker.on_robot_publish(on_publish)
+
+    def on_robot_peer(ip):
+        app.robot_peer = ip
+        if app.hub is not None and not cfg.device_ip:
+            task = asyncio.get_running_loop().create_task(_restart_hub(app, ip, where["hub_mqtt"]))
+            app.tasks.add(task)
+            task.add_done_callback(app.tasks.discard)
+    broker.on_robot_peer(on_robot_peer)
+
+    if not setup_mode:
+        await broker.start(where["broker"], cfg.broker_port, tls)  # R11: listen on the robot's port directly
+        app.held.add((cfg.broker_port, "tcp"))
+        if cfg.integration_api:  # C3: no 13267 while it is off
+            app.api_server = await cloud_api.serve(where["api"], cfg.api_port, app.api, tls)
+            app.held.add((cfg.api_port, "tcp"))
+        app.uploads_handler = uploads.Uploads(store, cfg.device_ip, vault=vault, on_frame=take_frame)
+        app.uploads = await uploads.serve(where["uploads"], cfg.upload_http_port, app.uploads_handler)  # plain HTTP
+        app.held.add((cfg.upload_http_port, "tcp"))
+        if cfg.hub:
+            app.hub = await start_hub(cfg, where["hub_mqtt"])
+            if app.hub.status.state == "running":
+                app.held |= set(HUB_PORTS)
+    if cfg.dns == "on":
+        app.dns, app.dns_error = await start_dns(cfg, [] if setup_mode else dns_names(cfg), where["dns"])
+        if app.dns is not None:
+            app.held.add((53, "udp"))
+    app.extras = extras.Extras(robot, store, map_id=sel)  # without map_id room schedules answer 409
+    app.say = say.Say(camera)
+
+    def state():
+        return {**robot.state(), "setup_mode": setup_mode,
+                "hub": app.hub.status.as_dict() if app.hub is not None else None,
+                "dns": None if cfg.dns != "on" else {"running": app.dns is not None, "error": app.dns_error,
+                                                     "seen": app.dns.seen() if app.dns is not None else []}}
+    # the debug endpoint gets robot.call with the DEBUG origin fixed here, never the broker (RULES §4).
+    # inferred: a debug get is one raw call (no blocks of 12, no cache update, no push to the integration)
+    app.web = await web.serve(where["web"], cfg.web_port, state,
+                              lambda method, params: robot.call(method, params, web.COMMAND_TIMEOUT, DEBUG),
+                              camera, app.extras, app.say, forward.saved_map_file, ctx=ctx, device_ip=cfg.device_ip)
+    app.held.add((cfg.web_port, "tcp"))
+    if cfg.mqtt_host and not setup_mode:  # RULES §2: empty = no discovery entities
+        app.discovery = Discovery(cfg, broker, robot, store, app.extras, voices.Voices(robot, cfg), forward, ctx=ctx)
+        app.extras.rooms = app.discovery._room_ids  # F9: room schedules need the map's room ids
+        app.discovery.start()
+    return app
+
+
+async def stop(app):
+    await app.say.stop()  # its shielded intercom end and viewer close run before the camera stops
+    await app.camera.stop()  # before the broker: its final interupt must still reach the robot (R8)
+    if app.discovery is not None:
+        await app.discovery.stop()
+    else:
+        await app.ctx.commands.stop()
+    for task in list(app.tasks):
+        task.cancel()
+    await asyncio.gather(*app.tasks, return_exceptions=True)
+    for server in (app.web, app.uploads, app.api_server):
+        if server is not None:
+            await httpd.stop(server)
+    if app.hub is not None:
+        await app.hub.stop()
+    if app.dns is not None:
+        app.dns.stop()
+    await app.broker.stop()
+
+
+async def main(options="/data/options.json", root="/data"):
+    cfg = config.load(options)
+    logging.basicConfig(level=cfg.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    app = await start(cfg, root)
+    done = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):  # Supervisor stops add-ons with SIGTERM
+        loop.add_signal_handler(sig, done.set)
+    await done.wait()
+    await stop(app)
+
+
+if __name__ == "__main__":
+    asyncio.run(main(*sys.argv[1:3]))

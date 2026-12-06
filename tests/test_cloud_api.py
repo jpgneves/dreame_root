@@ -25,8 +25,9 @@ def dumps(obj):
 
 
 def cfg(tls_files, **kw):
+    # integration_api on: these tests drive the relay API and its broker clients (off by default since PHASE2 C3)
     base = dict(advertise_host="192.0.2.10", tls_cert_file=tls_files[0], tls_key_file=tls_files[1],
-                device_id=DID, broker_port=0, web_port=0, api_port=0, upload_http_port=0)
+                device_id=DID, broker_port=0, web_port=0, api_port=0, upload_http_port=0, integration_api=True)
     return Config(**{**base, **kw})
 
 
