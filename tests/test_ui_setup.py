@@ -272,3 +272,74 @@ def test_pin_change_sends_the_flag_and_both_pins():
     assert re.search(r'post\("api/setup/camera/pin",\s*{new_pin: a, new_pin_again: b, stored_in_password_manager:',
                      JS)
     assert 'type="password"' in HTML.split('id="h-camera"')[1]  # the new PIN is never shown
+
+
+# ---------------------------------------------------------------- camera PIN removal and first set
+
+def _node(code):
+    """The value `code` leaves in this.out, run after the page's own script."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed: this test needs it to run the page's own functions")
+    script = f"const vm = require('vm'); const fs = require('fs'); const ctx = {{}}; vm.createContext(ctx);\n" \
+             f"vm.runInContext(fs.readFileSync({json.dumps(str(UI / 'setup.js'))}, 'utf8') + {json.dumps(code)}, ctx);\n" \
+             "process.stdout.write(JSON.stringify(ctx.out));\n"
+    done = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_remove_section_is_shown_only_with_the_option():
+    assert '<div id="pin-remove" hidden>' in HTML
+    assert '$("pin-remove").hidden = !(cam && cam.wired && cam.pin_remove);' in JS
+    assert '$("btn-pin-arm").disabled = !(cam && cam.wired && cam.pin_remove && cam.no_pin);' in JS  # on: no PIN only
+    section = HTML.split('id="pin-remove"')[1]
+    assert section.count('type="password"') == 2 and "not been run on a robot" in section  # the PIN is never shown
+    for button in ("btn-pin-read", "btn-pin-remove", "btn-pin-arm", "btn-pin-disarm", "btn-pin-set"):
+        assert f'id="{button}"' in section
+    assert all(f'id="{b}" disabled' in section for b in ("btn-pin-remove", "btn-pin-arm", "btn-pin-disarm",
+                                                         "btn-pin-set"))
+
+
+def test_remove_needs_the_typed_word_and_the_box():
+    assert "Type REMOVE to confirm" in HTML and "deletes its" in HTML.split('id="in-pin-remove-ack"')[1][:200]
+    assert re.search(r'post\("api/setup/camera/pin_remove",\s*{confirm: typed, video_off_and_pictures_deleted: ack}', JS)
+    assert re.search(r'post\("api/setup/camera/pin_set",\s*{new_pin: a, new_pin_again: b, stored_in_password_manager:',
+                     JS)
+    assert 'post("api/setup/camera/pin_arm", {armed})' in JS and 'post("api/setup/camera/pin_state", {})' in JS
+
+
+def test_remove_texts_and_gates():
+    ok = {"wired": True, "pin_remove": True, "pin_remove_blocked": None, "pin_set_blocked": None, "pin_state": None}
+    removes = [[ok, "REMOVE", True], [ok, "REMOVE", False], [ok, "remove", True], [ok, "", True],
+               [{**ok, "pin_remove": False}, "REMOVE", True], [{**ok, "pin_remove_blocked": "why"}, "REMOVE", True],
+               [{**ok, "pin_state": {"code": 1, "fail": 1}}, "REMOVE", True],
+               [{**ok, "pin_pending": True}, "REMOVE", True], [None, "REMOVE", True]]
+    firsts = [[ok, "1357", "1357", True], [ok, "1357", "1358", True], [ok, "135", "135", True],
+              [ok, "1357", "1357", False], [{**ok, "pin_remove": False}, "1357", "1357", True],
+              [{**ok, "pin_set_blocked": "why"}, "1357", "1357", True],
+              [{**ok, "pin_state": {"code": 3, "fail": 5}}, "1357", "1357", True]]
+    cams = {"yes": {"wired": True, "no_pin": "yes", "pin_state": None},
+            "pending": {"wired": True, "no_pin": "pending", "pin_state": None, "armed": True,
+                        "reset_mode": {"value": 1, "age_s": 12}},
+            "normal": {"wired": True, "no_pin": None, "pin_state": None}}
+    reads = [{"value": "no_pin", "settled": "removed"}, {"value": "set", "settled": "not_removed"},
+             {"value": "locked", "settled": None}, {"value": "set", "settled": "pin_set"},
+             {"value": "no_pin", "settled": None, "no_pin": None}, {"value": "remembered"}]
+    code = (f"const R = {json.dumps(removes)}; const F = {json.dumps(firsts)}; const C = {json.dumps(cams)};"
+            f"const A = {json.dumps(reads)};"
+            "const each = f => Object.fromEntries(Object.entries(C).map(([k, v]) => [k, f(v)]));"
+            "this.out = [R.map(r => removeBlock(...r)), F.map(f => firstPinBlock(...f)), each(pinText),"
+            "each(noPinText), A.map(accessText), ['dock', 'buttons', 'none', undefined].map(stepText)];")
+    remove, first, pin, recorded, access, steps = _node(code)
+    assert remove[0] == "" and all(remove[1:]) and remove[5] == "why"
+    assert first[0] == "" and all(first[1:]) and first[5] == "why"
+    assert "no PIN" in pin["yes"] and "unknown" in pin["pending"] and pin["normal"] == "PIN checks are running."
+    assert "stopped" in pin["yes"] and "stopped" in pin["pending"]  # never "PIN checks are running"
+    assert "no PIN" in recorded["yes"] and "No button state seen" in recorded["yes"]
+    assert "unknown" in recorded["pending"] and "is on" in recorded["pending"] and "12 s ago" in recorded["pending"]
+    assert recorded["normal"] == "Recorded here: the robot has a PIN."
+    assert "no PIN" in access[0] and "took" in access[0] and "did not take" in access[1] and "locked" in access[2]
+    assert "step 2" in access[3] and "nothing changed" in access[4] and "remembered" in access[5]
+    assert "Dock button 3 times" in steps[0] and "3 seconds" in steps[1] and "voice prompt" in steps[1]
+    assert "no step" in steps[2] and "3 seconds" in steps[2] and "Ask" in steps[3]

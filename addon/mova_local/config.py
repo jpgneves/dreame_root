@@ -57,6 +57,7 @@ class Config:
     # camera
     camera_pin: str = _opt("str?", "", secret=True)
     camera_pin_change: bool = _opt("bool", False)  # PLAN3 §2: the ingress PIN change route (slice D); off until T5
+    camera_pin_remove: bool = _opt("bool", False)  # ingress PIN removal and first set; never run on a robot yet
     rt_url: str = _opt("str?", "")
     ledger_import_file: str = _opt("str?", "")
     # built-in Tencent hub

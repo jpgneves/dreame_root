@@ -42,6 +42,14 @@ Class R routes (peer class "ha"; POST bodies are JSON objects, unknown keys refu
                                     (pets) has no route: the guard allows the key, nothing sends it yet
     Lists are full replacements. An item equal to the first values of a saved item is sent as that raw item (keeps
     angles and values the robot adds); other items are ints, a new rect/mop/ramp gets a 5th value 0 (angle).
+    POST /api/mapedit/floor_plan/wall {"map_id", "room", "wall": [x0, y0, x1, y1] (its stored coords, Segment
+                                    "orig"), "position": new x of a vertical wall / y of a horizontal one}:
+                                    wallInfoV3 + doorInfoV3 (WallEditPage, report walls FACTS.md): the wall in
+                                    every visible room holding it, each such room's previous wall end and next wall
+                                    begin, and the door on it, as [stored 4, new 4]; changed items only. Range as
+                                    the app: between the nearest overlapping parallel walls, else stored ± 5000 mm;
+                                    100 mm steps. Not while a task is open; hidden rooms refused. The app has no
+                                    separate door edit: a door only moves with its wall
     POST /api/mapedit/router        {"map_id", "x", "y"}           wrp                       [T device.py:6451-6460]
     POST /api/mapedit/map/rename    {"map_id", "name"}             nrism                     [T device.py:6554-6567]
     POST /api/mapedit/map/rotate    {"map_id"?, "rotation"}        smra, 0/90/180/270        [T device.py:6569-6587]
@@ -126,6 +134,7 @@ FURNITURE_KEY = "mapfurniture_v2"
 FURNITURE_TOLERANCE = 1  # mm (and degrees): undo compares the robot's rows with what an edit should have produced
 MAX_FURNITURE = 30  # rows sent, delete rows included (furniture.md §5) [inferred: the app counts the raw list]
 UNCHANGED, CHANGED, DELETED = 0, 1, 3  # editType (furniture.md §1); the app never writes 2
+WALL_REACH, WALL_STEP = 5000, 100  # mm: WallEditPage's limit without a neighbour wall, and its move step
 
 
 class Refused(Exception):
@@ -530,6 +539,76 @@ def furniture_undo(rows, record):
     return _furniture_list(rows, moved, gone, back)
 
 
+def _span(s, vertical):
+    """(position, low end, high end) of an axis-parallel Segment."""
+    a, b = ("y0", "y1") if vertical else ("x0", "x1")
+    return s["x0" if vertical else "y0"], min(s[a], s[b]), max(s[a], s[b])
+
+
+def move_wall(model, room, wall, position):
+    """WallEditPage's wall move (walls FACTS.md): (payload, inverse). Both list [stored 4, coords 4] items of the
+    changed walls and doors only; the inverse carries the coords before the edit."""
+    plan, hidden = model["floor_plan"], set(model["hidden"] or ())
+    _need(plan is not None, "this map has no readable floor plan (walls_info)", 409)
+    r = next((r for r in plan["rooms"] if _int(room, 1, 255) and r["id"] == room and room not in hidden), None)
+    _need(r is not None, "room is not on the floor plan, or is hidden")
+    _need(isinstance(wall, list) and len(wall) == 4 and all(_int(v) for v in wall), "wall: its 4 stored coordinates")
+    s = next((w for w in r["walls"] if w["orig"] == wall), None)
+    _need(s is not None, "wall is not in this room")
+    vertical = wall[0] == wall[2]  # the app's test, on the stored coords
+    xy = (s["x0"], s["y0"], s["x1"], s["y1"])
+    _need((vertical or wall[1] == wall[3]) and (s["x0"] == s["x1"]) == vertical and xy[:2] != xy[2:],
+          "only a straight horizontal or vertical wall can move")
+    pos, lo, hi = _span(s, vertical)
+
+    def same(w):
+        return (w["x0"], w["y0"], w["x1"], w["y1"]) in (xy, xy[2:] + xy[:2])
+    visible = [x for x in plan["rooms"] if x["id"] not in hidden]
+    stops = sorted({_span(w, vertical)[0] for x in visible for w in x["walls"] if not same(w)
+                    and (w["orig"][0] == w["orig"][2]) == vertical and _span(w, vertical)[1] < hi
+                    and lo < _span(w, vertical)[2]})
+    low = high = None  # the app's range: the nearest stop on each side (it may reach a stop, not pass it)
+    if stops and pos <= stops[0]:
+        high = stops[0]
+    elif stops and pos >= stops[-1]:
+        low = stops[-1]
+    elif stops:
+        i = next(i for i, c in enumerate(stops) if pos < c)
+        low, high = stops[i - 1], stops[i]
+    stored = wall[0] if vertical else wall[1]
+    low = stored - WALL_REACH if low is None else low
+    high = stored + WALL_REACH if high is None else high
+    _need(type(position) is int and low <= position <= high, f"position must be an int from {low} to {high}")
+    _need(position != pos, "the wall is already there")
+    _need(position in (stored, low, high) or (position - pos) % WALL_STEP == 0 or (position - stored) % WALL_STEP == 0,
+          f"the app moves a wall in {WALL_STEP} mm steps from where it is or where it was stored")
+
+    axis = 0 if vertical else 1
+    now = {(n, i): [w["x0"], w["y0"], w["x1"], w["y1"]] for n, x in enumerate(plan["rooms"])
+           for i, w in enumerate(x["walls"])}
+    new = {k: list(v) for k, v in now.items()}
+    for n, x in enumerate(plan["rooms"]):
+        if x["id"] in hidden:
+            continue
+        for i, w in enumerate(x["walls"]):
+            if same(w):  # this wall's both ends, the previous wall's end, the next wall's begin
+                for j, ends in ((i, (0, 2)), (i - 1, (2,)), (i + 1, (0,))):
+                    for e in ends:
+                        new[n, j % len(x["walls"])][e + axis] = position
+    doors = [d for d in plan["doors"] if (d["x0"] == d["x1"]) == vertical and _span(d, vertical)[0] == pos
+             and lo <= _span(d, vertical)[1] and _span(d, vertical)[2] <= hi]
+
+    def walls_info(coords):
+        rooms = [{"i": x["id"], "w": [w["orig"] + coords[n, i] for i, w in enumerate(x["walls"])
+                                      if new[n, i] != now[n, i]]} for n, x in enumerate(plan["rooms"])]
+        return [x for x in rooms if x["w"]]
+    door = doors[-1] if doors else None  # the app keeps the last door it finds on the wall
+    old = [door["x0"], door["y0"], door["x1"], door["y1"]] if door else None
+    moved = [position if k % 2 == axis else v for k, v in enumerate(old)] if door else None
+    return ({"wallInfoV3": walls_info(new), "doorInfoV3": [door["orig"] + moved] if door else []},
+            {"wallInfoV3": walls_info(now), "doorInfoV3": [door["orig"] + old] if door else []})
+
+
 def set_router(model, x, y):
     _need(_int(x) and _int(y), "x and y must be ints")
     return {"wrp": [x, y]}, mapdata.inverse(model, "wrp")
@@ -586,6 +665,7 @@ class MapEdit:
             ("POST", r + "carpets/cleanset"): (_route(self._carpet_cleanset), "ha"),
             ("GET", r + "multi_floor"): (_route(self._multi_floor_state), "ha"),
             ("POST", r + "furniture"): (_route(self._furniture), "ha"),
+            ("POST", r + "floor_plan/wall"): (_route(self._move_wall), "ha"),
             ("POST", r + "router"): (_route(self._router), "ha"),
             ("POST", r + "map/rename"): (_route(self._map_rename), "ha"),
             ("POST", r + "map/rotate"): (_route(self._map_rotate), "ha"),
@@ -763,8 +843,10 @@ class MapEdit:
         def build(model):
             current = model["carpet_cleanset"]
             live = self._live_frame() if current is None else None
-            if live is not None and live.map_id == body["map_id"]:  # Tasshack copies it from the live map
-                current = mapdata.decode(mapimg.tail_json(live))["carpet_cleanset"]  # [T map.py:1695-1699]
+            tail = mapimg.tail_json(live) if live is not None else None
+            # a live frame names its saved map in tail `curid`; its header id is a session counter (observed 06/12)
+            if isinstance(tail, dict) and tail.get("curid") == body["map_id"]:
+                current = mapdata.decode(tail)["carpet_cleanset"]  # Tasshack copies it from the live map [T map.py:1695-1699]
             return set_carpet_cleanset(current, body["carpets"])
         return await self._tail_edit(ctx, body, ("carpets",), build, "carpet_cleanset")
 
@@ -775,6 +857,12 @@ class MapEdit:
         return await self._tail_edit(ctx, body, tuple(k for k in keys if k in body),
                                      lambda m: set_furniture(m, body.get("add", []), body.get("move", []),
                                                              body.get("remove", []), body.get("read")), "furniture")
+
+    async def _move_wall(self, ctx, body):
+        _keys(body, ("map_id", "room", "wall", "position"))
+        _need(not entities.task_open(ctx.cache), "not while a task is open", 409)  # the app's stop dialog
+        return await self._tail_edit(ctx, body, ("room", "wall", "position"), lambda m: move_wall(
+            m, body["room"], body["wall"], body["position"]), "move_wall")
 
     async def _router(self, ctx, body):
         _need(not entities.task_open(ctx.cache), "not while a task is open", 409)  # [T device.py:6455-6456]

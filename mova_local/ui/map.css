@@ -44,6 +44,10 @@ caption { text-align: left; color: var(--muted); }
 .curtain { stroke: var(--curtain); stroke-width: 4; stroke-dasharray: 12 3 2 3; }
 .low { fill: var(--low); fill-opacity: .15; stroke: var(--low); stroke-width: 4; stroke-dasharray: 1 0; }
 .carpet { fill: var(--carpet); fill-opacity: .2; stroke: var(--carpet); stroke-width: 2; stroke-dasharray: 3 2; }
+.fp-wall { stroke: var(--muted); stroke-width: 1.5; stroke-linecap: square; }
+.fp-wall.picked { stroke: var(--focus); stroke-width: 5; }
+.fp-wall.moved { stroke: var(--focus); stroke-width: 3; stroke-dasharray: 6 4; }
+.fp-door { stroke: var(--muted); stroke-width: 5; stroke-linecap: butt; }
 .furniture { fill: var(--furn); fill-opacity: .35; stroke: var(--furn); stroke-width: 2; }
 .cruise { fill: var(--focus); stroke: var(--bg); stroke-width: 1; }
 .removed { opacity: .35; }
@@ -65,3 +69,4 @@ caption { text-align: left; color: var(--muted); }
 .swatch.low { border: 3px double var(--low); }
 .swatch.carpet { border: 2px dashed var(--carpet); }
 .swatch.furniture { border: 2px solid var(--furn); }
+.swatch.fp-wall { height: 0; border: 1px solid var(--muted); }

@@ -96,7 +96,9 @@ def test_provider_shape_and_routes(tmp_path):
                               ("POST", "/api/setup/certificate"), ("POST", "/api/setup/licence/backup"),
                               ("POST", "/api/setup/licence/download"), ("POST", "/api/setup/licence/generate"),
                               ("POST", "/api/setup/licence/switch"), ("POST", "/api/setup/licence/rollback"),
-                              ("POST", "/api/setup/camera/pin"), ("POST", "/api/setup/camera/pin_latch/clear")}
+                              ("POST", "/api/setup/camera/pin"), ("POST", "/api/setup/camera/pin_latch/clear"),
+                              ("POST", "/api/setup/camera/pin_state"), ("POST", "/api/setup/camera/pin_remove"),
+                              ("POST", "/api/setup/camera/pin_arm"), ("POST", "/api/setup/camera/pin_set")}
     assert {cls for _, cls in ob.routes.values()} == {"ingress"}
     web._provider_routes(SimpleNamespace(providers=[ob]))  # no clash with a built-in path
 

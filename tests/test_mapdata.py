@@ -48,7 +48,7 @@ def test_non_object_tail_gives_empty_model(bad):
     m = mapdata.decode(bad)
     assert m["raw"] is None and m["rooms"] == {}
     for k in ("hidden", "walls", "no_go", "no_mop", "thresholds", "curtains", "obstacles", "router",
-              "saved_status", "custome_clean", "carpet_cleanset", "furniture"):
+              "saved_status", "custome_clean", "carpet_cleanset", "furniture", "floor_plan"):
         assert m[k] is None
     assert m["carpets"] == {"added": None, "deleted": None, "detected": None}
     assert m["sequence"] == {"form": None, "order": []}

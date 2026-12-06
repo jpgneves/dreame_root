@@ -10,6 +10,14 @@ PLAN3 (slice D): the PIN latch (B1; a hard latch, code 3 or one try left, surviv
 page's clear), the PIN change (§2: change_pin, settled at the first verify after a restart with a pending key in
 setup.json; routes in onboard.py), and FillLight, a provider for the fill light of live video.
 Slice W wiring: onboard.Onboard(store, options, camera=camera) and providers [..., camera_mod.FillLight(camera)].
+
+PIN removal and first set (option camera_pin_remove; routes in onboard.py): read_access (10001/4 piid 1100),
+remove_pin (1102 then 1103), arm_reset (1104), set_first_pin (1101 without oldcode). BUILT FROM THE VENDOR APP'S
+CODE, NEVER RUN ON A ROBOT: every reply shape is [inferred]. Each call carries a session, as the app's sendAction
+adds one to every 10001 action, null params included (so 1100 and 1103 send {"session"}).
+While setup.json holds NO_PIN ("pending" = a removal was sent and its outcome is unknown, "yes" = the robot has no
+PIN) no 1102 verify is sent by anything: unlock and _verify stop first, and the setup page's clear does not lift it.
+Only a clean 1100 answer (read_access) moves that recorded state.
 """
 import asyncio
 import hashlib
@@ -62,6 +70,13 @@ HARD_FAIL = 4  # failed tries after which one more locks the camera (5 lock, cam
 NEW_PIN = re.compile(r"[0-9]{4}")  # camera.md: the app's PIN has 4 digits (this.digit = 4)
 PENDING = "camera_pin_pending"  # setup.json key: the new PIN between the 1101 and its confirming verify
 PIN_CHANGE_PERIOD = 600.0  # one PIN change per 10 min
+# PIN removal and first set [inferred from the vendor app; never run on a robot]
+NO_PIN = "camera_no_pin"  # setup.json key: "pending" (removal sent, outcome unknown) or "yes" (the robot has no PIN)
+REMOVE_TIMEOUT = 20.0  # [inferred] the app waits 20 s on a removal (the robot deletes its pictures)
+# [inferred] pushed by the robot: 1 = its buttons were pressed, 2 = a reset was done. The app subscribes to it,
+# reads it from the cloud's copy and opens its "set" button on 1. Not readable: get_properties answered -1 (live
+# 06/12, from the task notes, not re-checked here), and no push of it has been seen locally yet.
+RESET_MODE = (10001, 1103)
 FILL = (10001, 9)  # fill-light brightness: "40".."100", "101" = auto (camera.md; live 06/12 reads "101")
 FILL_MIN, FILL_MAX, FILL_AUTO = 40, 100, "101"
 
@@ -141,6 +156,16 @@ def _shape(result):
     return f"{sorted(result)[:8]} out {items[:4]}"[:300]
 
 
+def _out0(result):
+    """The first out item of a reply whose top-level code is exactly 0, or None. The app reads these replies only
+    when result.code == 0, and an observed action reply carries "code": 0 (PROTOCOL §4.3); a 10001/4 reply
+    without it has not been seen, and would read as unknown here [unproven]."""
+    if not (isinstance(result, dict) and type(result.get("code")) is int and result["code"] == 0):
+        return None
+    out = result.get("out")
+    return out[0] if isinstance(out, list) and out and isinstance(out[0], dict) else None
+
+
 def _near_lock(reply):
     """A wrong answer whose fail count leaves one try or none before the lock."""
     return reply[0] == replies.PIN_WRONG and type(reply[1]) is int and reply[1] >= HARD_FAIL
@@ -178,7 +203,8 @@ class Camera:
         self._task = None
         self._new_segment = asyncio.Event()
         self._changing = False  # a PIN change is in flight: no verify, clip or viewer may start (PLAN3 §2)
-        self._last_change = None  # monotonic start of the last PIN change attempt
+        self._last_change = None  # monotonic start of the last PIN change or removal attempt
+        self.armed = None  # the last 1104 value the robot answered in this run (None: none sent)
 
     @property
     def running(self):
@@ -230,6 +256,7 @@ class Camera:
         """Verify the PIN (10001/4 piid 1102). Returns the reply's code (2 = good) or None for an unknown shape.
         Raises PinLocked on code 1 or 3, and from then on without sending, until the PIN changes or the latch is
         cleared."""
+        self._no_pin_stop()  # before the latch and the pending settle: neither may send a verify
         state = self.pin_state
         if state is not None:
             raise PinLocked(f"camera PIN {'wrong' if state['code'] == replies.PIN_WRONG else 'locked'}: "
@@ -289,6 +316,7 @@ class Camera:
     async def _verify(self, pin, session):
         """One 1102 verify without lazymode (PLAN3 §2 step 3). Returns (code, fail) or None. Sends nothing while
         latched; the callers latch on the answer (S0 audit: every 1102 goes through the latch)."""
+        self._no_pin_stop()
         if self.pin_state is not None:
             raise PinLocked("camera PIN verifies are stopped until the latch is cleared")
         result = await self._act(4, guard.PIN_VERIFY, {"oldcode": _wire(pin), "session": session})
@@ -335,24 +363,10 @@ class Camera:
         within 10 min, an unsettled change), PinLocked (latched), ClipFailed (setup.json unreadable)."""
         if not (isinstance(new, str) and NEW_PIN.fullmatch(new)) or not self.pin or new == self.pin:
             raise ValueError("the new PIN must be 4 digits and differ from the current one")
-        if self.running or self.viewers or self._changing:
-            raise Busy("the camera is in use; close the video first")
-        now = self._clock()
-        if self._last_change is not None and now - self._last_change < PIN_CHANGE_PERIOD:
-            raise Busy(f"one PIN change per {int(PIN_CHANGE_PERIOD // 60)} minutes; try again later")
-        if self.pin_state is not None:
-            raise PinLocked("camera PIN verifies are stopped; clear the latch first")
-        if self._setup().get(PENDING) is not None:
-            raise Busy("an earlier PIN change is not settled yet; open the video once to settle it")
-        self._changing, self._last_change = True, now
+        self._changing, self._last_change = True, self._refuse_pin_flow()
         try:
             session = new_session()
-            reply = await self._verify(self.pin, session)
-            if reply is not None and reply[0] in (replies.PIN_WRONG, replies.PIN_LOCKED):
-                self._set_latch(*reply)
-                raise PinLocked("the robot did not accept the current PIN; verifies stopped")
-            if reply is None or reply[0] != replies.PIN_OK:
-                raise ClipFailed("the robot did not confirm the current PIN; nothing changed")
+            await self._verify_current(session)
             self._save_setup(**{PENDING: new})
             value = json.dumps({"oldcode": _wire(self.pin), "newcode": _wire(new), "session": session},
                                separators=(",", ":"))
@@ -369,6 +383,222 @@ class Camera:
             except (RobotOffline, RobotError, TimeoutError) as e:
                 log.warning("PIN change reply lost or refused (%s): checking both PINs", type(e).__name__)
             return await self._settle(new, session)
+        finally:
+            self._changing = False
+
+    def _refuse_pin_flow(self):
+        """The refusals a PIN change and a removal share, before anything is sent. Returns the monotonic now."""
+        if self.running or self.viewers or self._changing:
+            raise Busy("the camera is in use; close the video first")
+        now = self._clock()
+        if self._last_change is not None and now - self._last_change < PIN_CHANGE_PERIOD:
+            raise Busy(f"one PIN change or removal per {int(PIN_CHANGE_PERIOD // 60)} minutes; try again later")
+        self._no_pin_stop()
+        if self.pin_state is not None:
+            raise PinLocked("camera PIN verifies are stopped; clear the latch first")
+        if self._setup().get(PENDING) is not None:
+            raise Busy("an earlier PIN change is not settled yet; open the video once to settle it")
+        return now
+
+    async def _verify_current(self, session):
+        """The stored PIN must answer 2 before a change or a removal; a wrong or locked answer latches."""
+        reply = await self._verify(self.pin, session)
+        if reply is not None and reply[0] in (replies.PIN_WRONG, replies.PIN_LOCKED):
+            self._set_latch(*reply)
+            raise PinLocked("the robot did not accept the current PIN; verifies stopped")
+        if reply is None or reply[0] != replies.PIN_OK:
+            raise ClipFailed("the robot did not confirm the current PIN; nothing changed")
+
+    # PIN removal and first set [inferred from the vendor app; never run on a robot]
+
+    @property
+    def no_pin(self):
+        """None, "pending" (a removal was sent, its outcome is unknown) or "yes" (the robot has no PIN): setup.json
+        NO_PIN. Any other stored value reads as "pending"."""
+        try:
+            value = self._setup().get(NO_PIN)
+        except ClipFailed:
+            return None  # an unreadable setup.json must not stop video (as pin_pending); onboard reports it
+        return None if value is None else "yes" if value == "yes" else "pending"
+
+    def _no_pin_stop(self):
+        """No 1102 verify while the robot has no PIN or its PIN state is unknown: each one could cost a try."""
+        state = self.no_pin
+        if state is not None:
+            raise PinLocked("the robot has no camera PIN: PIN checks are stopped until a first PIN is set"
+                            if state == "yes" else
+                            "the camera PIN state is unknown after a removal attempt: PIN checks are stopped")
+
+    @property
+    def reset_mode(self):
+        """What the robot last pushed for 10001.1103, {"value": int, "age_s": int}, or None (no number seen). A
+        decimal string counts: the app compares it loosely."""
+        item = getattr(self.robot, "cache", {}).get(RESET_MODE)
+        value = replies._int(item[0]) if item is not None else None
+        if value is None:
+            return None
+        return {"value": value, "age_s": max(0, int(self._wall() - item[1] / 1000))}
+
+    async def _pin_act(self, piid, body, kind=None, timeout=CALL_TIMEOUT):
+        """One 10001/4 call of these flows, with a ticket of `kind` over exactly these params (guard R17).
+        A robot error is raised without its text: it may echo the params, which can hold a PIN hash."""
+        value = json.dumps(body, separators=(",", ":"))
+        params = {"siid": SIID, "aiid": 4, "in": [{"piid": piid, "value": value}]}
+        ticket = guard.digest("action", params)
+        if kind is not None:
+            self.robot.guard.issue_edit(kind, ticket)
+        try:
+            return await self.robot.call("action", params, timeout)
+        except RobotError:
+            raise RobotError("the robot answered an error") from None
+        finally:
+            if kind is not None:
+                self.robot.guard.revoke(kind, ticket)  # a ticket the guard did not consume is gone at once
+
+    async def read_access(self):
+        """The robot's PIN state (10001/4 piid 1100; the app sends it at every video launch, so it is a read).
+        Returns (state, feature, settled).
+        state: "no_pin" (out[0].value 0), "remembered" (2), "locked" (3), "set" (any other int above 0: a PIN is
+        set and must be entered), or None for any other reply (then nothing below happens).
+        feature: None (no FEATURE key on out[0]), "dock" (1: the app's "tap Dock 3 times") or "buttons" ("hold
+        Spot + Clean + Dock 3 s"): the physical step the app asks for before a first PIN.
+        settled: what the answer changed in setup.json, or None. This is the only way out of NO_PIN, and it rests
+        on the [inferred] meaning of this reply, so it acts on exact shapes only (code 0, a plain int value):
+            "removed"      NO_PIN "pending" and no PIN on the robot: the stored PIN is dropped, NO_PIN "yes"
+            "not_removed"  NO_PIN "pending" and a PIN on the robot: NO_PIN dropped, the stored PIN stays
+            "pin_set"      NO_PIN "yes" and a PIN on the robot (a first set whose reply was lost, or one set in
+                           the vendor app): NO_PIN dropped. No PIN is ever stored from this answer.
+        Without NO_PIN nothing is recorded: an answer of "no PIN" alone never stops working video."""
+        if self.running or self.viewers or self._changing:
+            raise Busy("the camera is in use; close the video first")
+        self._changing = True  # no removal or first set may start under an answer that is on its way
+        try:
+            result = await self._pin_act(guard.PIN_STATE, {"session": new_session()})
+        finally:
+            self._changing = False
+        item = _out0(result)
+        value = item.get("value") if item is not None else None
+        if type(value) is not int or value < 0:
+            log.info("PIN state reply not understood, shape %s", _shape(result))
+            return None, None, None
+        state = {0: "no_pin", replies.PIN_OK: "remembered", replies.PIN_LOCKED: "locked"}.get(value, "set")
+        feature = None if "FEATURE" not in item else "dock" if replies._int(item["FEATURE"]) == 1 else "buttons"
+        marker, settled = self.no_pin, None
+        if value == 0 and marker == "pending":
+            self._save_setup(camera_pin=None, **{NO_PIN: "yes"})
+            self.pin, settled = "", "removed"
+        elif value != 0 and marker is not None:
+            self._save_setup(**{NO_PIN: None})
+            settled = "not_removed" if marker == "pending" else "pin_set"
+        log.info("PIN state read: %s, feature %s, settled %s", state, feature, settled)
+        return state, feature, settled
+
+    async def remove_pin(self):
+        """Remove the camera PIN. The robot deletes its pictures, and no video works until a PIN is set again.
+        Order: verify the stored PIN (must answer 2; wrong or locked latches), write NO_PIN "pending", send 1103
+        with a "pin_remove" ticket. Returns "removed" (out[0].value "ok": the stored PIN is dropped, NO_PIN "yes")
+        or "unknown" (any other reply, none, or a failed write: NO_PIN stays, so no verify is sent until
+        read_access settles it). Refusals before anything is sent: as change_pin.
+        In the app a cloud call deletes the cloud's pictures first (not ours to make), and another of its pages
+        sends 1103 with no PIN check: the robot does not check it [inferred], so the verify here is the only check."""
+        if not self.pin:
+            raise ValueError("no camera PIN is stored")
+        self._changing, self._last_change = True, self._refuse_pin_flow()
+        try:
+            session = new_session()
+            await self._verify_current(session)
+            try:
+                self._save_setup(**{NO_PIN: "pending"})
+            except OSError:  # no marker, no removal
+                raise ClipFailed("setup.json cannot be written; nothing was sent to remove the PIN") from None
+            try:
+                result = await self._pin_act(guard.PIN_REMOVE, {"session": session}, "pin_remove", REMOVE_TIMEOUT)
+            except Denied:  # refused before it was sent
+                self._save_setup(**{NO_PIN: None})
+                raise
+            except (RobotOffline, RobotError, TimeoutError) as e:
+                log.warning("PIN removal not answered (%s): PIN state unknown, PIN checks stopped", type(e).__name__)
+                return "unknown"
+            item = _out0(result)
+            if item is None or item.get("value") != "ok":
+                log.warning("PIN removal reply not understood, shape %s: PIN state unknown, PIN checks stopped",
+                            _shape(result))
+                return "unknown"
+            try:
+                self._save_setup(camera_pin=None, **{NO_PIN: "yes"})
+            except (OSError, ClipFailed) as e:
+                log.warning("PIN removed, but setup.json was not written (%s): PIN state stays unknown",
+                            type(e).__name__)
+                return "unknown"
+            self.pin = ""
+            log.info("camera PIN removed")
+            return "removed"
+        finally:
+            self._changing = False
+
+    async def arm_reset(self, on):
+        """Arm (True) or disarm the robot's button reset: 10001/4 piid 1104 {"value": 1|0}, "pin_arm" ticket. The
+        app sends 1 when its forgot-PIN page opens and 0 when it closes; its first-PIN page never arms. Armed only
+        while NO_PIN is set (no PIN, or unknown after a removal); disarmed in any state, or a first set would leave
+        the robot armed for good. Never while the camera is in use. Nothing here disarms by itself, a restart
+        included. Returns True when the robot answered code 0 [inferred: the app ignores this reply]."""
+        if on and self.no_pin is None:
+            raise Busy("the button reset is armed only while the robot has no PIN, or after a removal attempt")
+        if self.running or self.viewers or self._changing:
+            raise Busy("the camera is in use; close the video first")
+        result = await self._pin_act(guard.PIN_ARM, {"value": 1 if on else 0, "session": new_session()}, "pin_arm")
+        ok = isinstance(result, dict) and type(result.get("code")) is int and result["code"] == 0
+        if ok:
+            self.armed = bool(on)
+        log.info("button reset %s: %s", "armed" if on else "disarmed", "answered" if ok else _shape(result))
+        return ok
+
+    async def set_first_pin(self, new):
+        """A first PIN for a robot without one: 10001/4 piid 1101 {"newcode"} with a "pin_set" ticket, only while
+        NO_PIN is "yes". [unproven] the robot may take it only after its buttons were pressed (the app opens its
+        "set" button on 10001.1103 == 1 when the 1100 reply has FEATURE); then it answers something else here.
+        Returns:
+            "set"          out[0].value 1, the PIN stored in setup.json, and the one verify after it answered 2
+            "unconfirmed"  value 1 and stored, but that verify did not answer 2: latched, so no second try is spent
+            "refused"      the robot answered another value: nothing stored, NO_PIN stays "yes"
+            "unknown"      no answer, an unknown reply, or setup.json not written: nothing stored, NO_PIN stays
+                           "yes"; read_access tells whether a PIN is set now (it never stores one)."""
+        if not (isinstance(new, str) and NEW_PIN.fullmatch(new)):
+            raise ValueError("the PIN must be 4 digits")
+        if self.no_pin != "yes":
+            raise Busy("a first PIN is set only while this add-on has recorded that the robot has none")
+        if self.running or self.viewers or self._changing:
+            raise Busy("the camera is in use; close the video first")
+        if self.pin_state is not None:
+            raise PinLocked("camera PIN verifies are stopped; clear the latch first")
+        self._changing = True
+        try:
+            session = new_session()
+            try:
+                result = await self._pin_act(guard.PIN_CHANGE, {"newcode": _wire(new), "session": session}, "pin_set")
+            except (RobotOffline, RobotError, TimeoutError) as e:
+                log.warning("first PIN not answered (%s): read the PIN state", type(e).__name__)
+                return "unknown"
+            item = _out0(result)
+            if item is None or replies._int(item.get("value")) != 1:
+                log.info("first PIN not taken, reply shape %s", _shape(result))
+                return "unknown" if item is None else "refused"
+            try:
+                self._save_setup(camera_pin=new, **{NO_PIN: None})
+            except (OSError, ClipFailed) as e:
+                log.warning("first PIN set, but setup.json was not written (%s)", type(e).__name__)
+                return "unknown"
+            self.pin = new
+            log.info("first camera PIN set")
+            try:
+                reply = await self._verify(new, session)
+            except (ClipFailed, *CALL_ERRORS) as e:
+                log.warning("first PIN check failed: %s", type(e).__name__)
+                reply = None
+            if reply is not None and reply[0] == replies.PIN_OK:
+                return "set"
+            self._set_latch(*(reply or (None, None)))  # anything but a clean 2: no second try
+            return "unconfirmed"
         finally:
             self._changing = False
 

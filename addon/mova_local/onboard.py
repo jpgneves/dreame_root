@@ -33,8 +33,25 @@ certificate). No answer carries a secret, a PEM or a licence value.
                                          setup.json at restart, so a stale one would burn tries), and only when
                                          setup.json holds the PIN the camera runs with.
     POST /api/setup/camera/pin_latch/clear  {} clears the PIN latch (camera.Camera.reset_pin_latch)
+PIN removal and first set (camera.py; built from the vendor app's code, never run on a robot). All four answer 403
+while the option camera_pin_remove is off:
+    POST /api/setup/camera/pin_state    {} asks the robot (camera.Camera.read_access). 200 {value: "no_pin" | "set" |
+                                         "remembered" | "locked", feature: "none" | "dock" | "buttons", settled:
+                                         None | "removed" | "not_removed" | "pin_set", no_pin}; 502 when the answer
+                                         is not understood (nothing changes then).
+    POST /api/setup/camera/pin_remove   {confirm: "REMOVE", video_off_and_pictures_deleted: true} removes the PIN
+                                         (camera.Camera.remove_pin). Gated as the PIN change (option camera_pin
+                                         empty, setup.json holds the running PIN). 200 {outcome: "removed"}; 502
+                                         {outcome: "unknown"}: PIN checks stay stopped until pin_state settles it.
+    POST /api/setup/camera/pin_arm      {armed: true | false} arms the robot's button reset (camera.Camera.arm_reset;
+                                         true only while no_pin is set). Nothing disarms it by itself.
+    POST /api/setup/camera/pin_set      {new_pin, new_pin_again: 4 digits, stored_in_password_manager: true} sets a
+                                         first PIN (camera.Camera.set_first_pin), only while no_pin is "yes" and the
+                                         option camera_pin is empty. 200 {outcome: "set"}; 502 {outcome:
+                                         "unconfirmed" | "refused" | "unknown"}.
 GET /api/setup/status also answers camera: {wired, pin_state: None | {code, fail}, pin_pending, pin_change,
-pin_change_blocked: None | why}. Never a PIN or a hash.
+pin_change_blocked: None | why, pin_remove, pin_remove_blocked: None | why, pin_set_blocked: None | why,
+no_pin: None | "pending" | "yes", armed: None | bool, reset_mode: None | {value, age_s}}. Never a PIN or a hash.
 
 Not here: the PSK self-test and the DNS wait before a switch (D4 steps 4-5) are the page's order of calls (O1, H1);
 the Supervisor restart after a change (D1) is W's.
@@ -210,7 +227,9 @@ class Onboard:
             ("POST", "certificate", self._certificate), ("POST", "licence/backup", self._backup),
             ("POST", "licence/download", self._download_once), ("POST", "licence/generate", self._generate),
             ("POST", "licence/switch", self._switch), ("POST", "licence/rollback", self._rollback),
-            ("POST", "camera/pin", self._pin_change), ("POST", "camera/pin_latch/clear", self._pin_clear))}
+            ("POST", "camera/pin", self._pin_change), ("POST", "camera/pin_latch/clear", self._pin_clear),
+            ("POST", "camera/pin_state", self._pin_read), ("POST", "camera/pin_remove", self._pin_remove),
+            ("POST", "camera/pin_arm", self._pin_arm), ("POST", "camera/pin_set", self._pin_set))}
 
     def configs(self, ctx):
         return ()
@@ -285,10 +304,14 @@ class Onboard:
 
     # ---- camera PIN (PLAN3 §2)
 
-    def _pin_blocked(self, setup):
-        """Why a PIN change cannot start (None when it can), from the options and setup.json only."""
-        if not self.cfg.camera_pin_change:
-            return "the add-on option camera_pin_change is off"
+    def _pin_blocked(self, setup, option="camera_pin_change"):
+        """Why a PIN change (or, with option camera_pin_remove, a removal) cannot start (None when it can), from
+        the options and setup.json only."""
+        if not getattr(self.cfg, option):
+            return f"the add-on option {option} is off"
+        if self.camera is not None and self.camera.no_pin is not None:
+            return "the robot has no PIN" if self.camera.no_pin == "yes" else \
+                "the PIN state is unknown after a removal attempt: read the PIN state first"
         if self.cfg.camera_pin:
             return "the PIN is set in the add-on options: save it on this page (setup.json), clear the option, restart"
         pin = setup.get("camera_pin")
@@ -301,7 +324,11 @@ class Onboard:
         if cam is None:
             return {"wired": False}
         return {"wired": True, "pin_state": cam.pin_state, "pin_pending": cam.pin_pending is not None,
-                "pin_change": self.cfg.camera_pin_change, "pin_change_blocked": self._pin_blocked(setup)}
+                "pin_change": self.cfg.camera_pin_change, "pin_change_blocked": self._pin_blocked(setup),
+                "pin_remove": self.cfg.camera_pin_remove,
+                "pin_remove_blocked": self._pin_blocked(setup, "camera_pin_remove"),
+                "pin_set_blocked": self._set_blocked(), "no_pin": cam.no_pin, "armed": cam.armed,
+                "reset_mode": cam.reset_mode}
 
     async def _pin_change(self, ctx, req, body):
         if self.camera is None:
@@ -340,6 +367,119 @@ class Onboard:
             return _no(400, "takes no parameters")
         self.camera.reset_pin_latch()
         return _ok()
+
+    # ---- camera PIN removal and first set (camera.py; never run on a robot)
+
+    def _remove_off(self):
+        """The refusal every removal route starts with, or None."""
+        if not self.cfg.camera_pin_remove:
+            return _no(403, "the add-on option camera_pin_remove is off")
+        if self.camera is None:
+            return _no(404, "the camera is not available")
+        return None
+
+    def _set_blocked(self):
+        """Why a first PIN cannot be set (None when it can), from the options and setup.json only."""
+        if not self.cfg.camera_pin_remove:
+            return "the add-on option camera_pin_remove is off"
+        if self.cfg.camera_pin:  # an option wins over setup.json at restart: the new PIN would never be used
+            return "the PIN is set in the add-on options: clear the option camera_pin and restart first"
+        if self.camera.no_pin != "yes":
+            return "only while this add-on has recorded that the robot has no PIN (read the PIN state)"
+        return None
+
+    async def _pin_read(self, ctx, req, body):
+        off = self._remove_off()
+        if off:
+            return off
+        if body:
+            return _no(400, "takes no parameters")
+        try:
+            state, feature, settled = await self.camera.read_access()
+        except camera.Busy as e:
+            return _no(409, str(e))
+        except TimeoutError:  # an OSError too: the robot did not answer (web.robot_error)
+            raise
+        except (camera.ClipFailed, OSError):
+            return _no(409, "setup.json cannot be read or written; fix or remove it")
+        if state is None:
+            return _no(502, "the robot's answer was not understood; nothing changed")
+        return _ok(value=state, feature=feature or "none", settled=settled, no_pin=self.camera.no_pin)
+
+    async def _pin_remove(self, ctx, req, body):
+        off = self._remove_off()
+        if off:
+            return off
+        try:
+            setup = self._setup()
+        except Unreadable:
+            return _no(409, "setup.json cannot be read; fix or remove it")
+        blocked = self._pin_blocked(setup, "camera_pin_remove")
+        if blocked:
+            return _no(409, blocked)
+        if set(body) != {"confirm", "video_off_and_pictures_deleted"} or body["confirm"] != "REMOVE" \
+                or body["video_off_and_pictures_deleted"] is not True:
+            return _no(400, 'type REMOVE to confirm (confirm: "REMOVE") and send video_off_and_pictures_deleted: '
+                            "true (no video works until a PIN is set again, and the robot deletes its pictures), "
+                            "nothing else")
+        try:
+            outcome = await self.camera.remove_pin()
+        except (camera.Busy, camera.PinLocked, ValueError) as e:
+            return _no(409, str(e))
+        except camera.ClipFailed as e:
+            return _no(502, str(e))
+        if outcome == "removed":
+            return _ok(outcome=outcome)
+        return _no(502, "the robot did not confirm the removal: the PIN state is unknown and PIN checks are "
+                        "stopped; read the PIN state", outcome=outcome)
+
+    async def _pin_arm(self, ctx, req, body):
+        off = self._remove_off()
+        if off:
+            return off
+        if set(body) != {"armed"} or type(body["armed"]) is not bool:
+            return _no(400, "give armed: true or false, nothing else")
+        try:
+            answered = await self.camera.arm_reset(body["armed"])
+        except camera.Busy as e:
+            return _no(409, str(e))
+        if not answered:
+            return _no(502, "the robot did not confirm; the button reset may or may not be armed")
+        return _ok(armed=body["armed"])
+
+    async def _pin_set(self, ctx, req, body):
+        off = self._remove_off()
+        if off:
+            return off
+        try:
+            self._setup()
+        except Unreadable:
+            return _no(409, "setup.json cannot be read; fix or remove it")
+        blocked = self._set_blocked()
+        if blocked:
+            return _no(409, blocked)
+        new = body.get("new_pin")
+        if set(body) != {"new_pin", "new_pin_again", "stored_in_password_manager"} \
+                or body["stored_in_password_manager"] is not True:
+            return _no(400, "give new_pin, new_pin_again and stored_in_password_manager: true (store the PIN in "
+                            "your password manager first), nothing else")
+        if not (isinstance(new, str) and camera.NEW_PIN.fullmatch(new)) or body["new_pin_again"] != new:
+            return _no(400, "the PIN must be 4 digits, typed the same twice")  # never echo it
+        try:
+            outcome = await self.camera.set_first_pin(new)
+        except (camera.Busy, camera.PinLocked) as e:
+            return _no(409, str(e))
+        except camera.ClipFailed as e:
+            return _no(502, str(e))
+        if outcome == "set":
+            return _ok(outcome=outcome)
+        return _no(502, {
+            "unconfirmed": "the robot took the PIN and it is saved here, but the check after it did not pass: PIN "
+                           "checks are stopped until you clear the stop",
+            "refused": "the robot did not take the PIN; nothing is saved. It may need the button step first",
+            "unknown": "no clear answer from the robot; nothing is saved. Read the PIN state: if a PIN is set "
+                       "now, it is the one you typed: save it in step 2 and restart",
+        }[outcome], outcome=outcome)
 
     # ---- certificate (D2)
 

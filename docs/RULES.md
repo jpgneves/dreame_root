@@ -89,7 +89,7 @@ Only rewrite the MOVA names listed in PROTOCOL.md §1 (and the Tencent names whe
 ### R17. Secrets and lock-outs stay internal
 - Action 10001/5 (licence read: its reply holds the device secret), action 10001/4 (camera PIN: only the internal PIN verify is sent; setting a PIN can lock the camera) and action 4/8 (shortcuts) pass from the internal origin only, never from the relay or the debug endpoint. A debug `vendor_lic` push also needs the stored licence backup.
 - On siid 10001 only actions 1 to 5 are sent (video, audio, fill light, PIN, licence read). Action 10001/7 is the vendor override on the app's debug page and is denied, and no 10001 property is ever written.
-- 10001/4 is one item. Piid 1102 is the PIN verify (keys among `oldcode`, `lazymode`, `session`). Piid 1101 (PIN change) needs a ticket of kind `pin` and exactly `oldcode`, `newcode`, `session`. Every other piid is denied from every origin: 1103 removes the PIN and deletes the pictures, 1104 arms the button reset.
+- 10001/4 is one item. Piid 1102 is the PIN verify (keys among `oldcode`, `lazymode`, `session`). Piid 1101 (PIN change) needs a ticket of kind `pin` and exactly `oldcode`, `newcode`, `session`. Since 0.3.2 four more forms pass, internal origin only, each with exact keys: 1100 `{session}` (PIN state read), 1103 `{session}` with a ticket of kind `pin_remove` (removes the PIN; the robot deletes its pictures), 1101 `{newcode, session}` with a ticket `pin_set` (first PIN), 1104 `{value 0|1, session}` with a ticket `pin_arm` (button reset). Every other piid or form is denied from every origin.
 - 4/8 is one piid 10 item holding `{"cmd", "params"}`. `cmd` is one of `EDIT_COMMAND`, `GET_COMMANDS`, `GET_COMMAND_BY_ID`, `GET_COMMAND_AREA_IDS`; `params` is an object. `EDIT_COMMAND` needs `type` as an integer 1 to 4, and type 4 (delete a shortcut, class X) needs a ticket of kind `shortcut`.
 - A wrong PIN answer (1102 reply `{"code": 1}`) or a locked camera (`{"code": 3}`) stops every further verify: the add-on keeps a latch in `pin_latch.json` until the PIN changes or the latch is cleared. Five wrong verifies lock the camera. An unknown reply shape is logged and video goes on as before [unverified until T0].
 
@@ -159,6 +159,7 @@ Option names are proposals. Defaults are the values that work for this robot.
 | Option | Type | Default | Purpose |
 |---|---|---|---|
 | `camera_pin` | password? | `""` | PIN; needed by every camera path |
+| `camera_pin_remove` | bool | `false` | PIN state read, PIN removal, button reset and first PIN set on the ingress page (EXTRAS §6.7). Run live once 06/12 |
 | `camera_pin_change` | bool | `false` | the PIN change on the ingress page. The PIN must then live in `setup.json`, not in `camera_pin`. T5 passed live 06/12 (old to new and back, video after each) |
 | `rt_url` | str? | `""` | hub FLV URL. Empty with `hub` on = the built-in hub, `http://127.0.0.1:18080/live.flv`; empty with `hub` off = real-time off. Use `str?`, not `url?` (R11). |
 | `ledger_import_file` | str? | `""` | a list of robot paths already requested by an earlier setup (one `/data/...` path per line, e.g. under `/ssl/mova_local/`). Merged into the ledger at every start, before anything listens; a bad file stops the start (R3). |

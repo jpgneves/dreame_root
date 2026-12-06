@@ -510,7 +510,8 @@ def test_p2_payloads_sent_today_still_pass(guard, origin, method, params):
 
 FREE = ["nsr", "cleanOrder", "cleanareaorder", "customeClean", "nsm", "asa", "hide_sneak",
         "carpetcleanset", "delsr", "vw", "vws", "cpt", "curtain", "spoint", "tpoint", "obstacleignore", "wrp",
-        "nrism", "smra", "sm", "RoomMopType", "addclean", "cr", "skipclean", "mapfurniture_v2", "obstacleconfirm"]
+        "nrism", "smra", "sm", "RoomMopType", "addclean", "cr", "skipclean", "mapfurniture_v2", "obstacleconfirm",
+        "wallInfoV3", "doorInfoV3"]
 
 
 @pytest.mark.parametrize("key", FREE)
@@ -522,6 +523,7 @@ def test_r13_free_keys_pass_from_every_origin(guard, key):
 @pytest.mark.parametrize("value", [
     {"unknown": 1}, {"sm": {}, "cleanup": 1}, {"SM": {}}, {"mapid": 1}, {}, [1], '"sm"', "5", "null",
     {"mapfurniture": []}, {"mfet": []},  # v1 furniture form: not built (PLAN3 slice F)
+    {"wallInfoV2": {}}, {"wallInfoV3": [], "wallInfoV2": {}},  # v2 wall form: not built (WallEditPage)
     '{"sm":{},"sm":{}}', '{"sm": {"a": 1, "a": 2}}', "not json", '{"sm":NaN}', '{"sm":Infinity}',
     "[" * 5000 + "]" * 5000, '{"sm":' + "[" * 5000 + "]" * 5000 + "}",
 ])
@@ -842,21 +844,93 @@ def pin_action(piid, body):
 PIN_SET = pin_action(1101, {"oldcode": "ab", "newcode": "cd", "session": "00"})
 
 
+HASH = "ab" * 32  # a sha256-shaped placeholder
+# PIN removal and first set (option camera_pin_remove): the only forms sent, each with its ticket kind
+PIN_STATE = pin_action(1100, {"session": "00"})
+PIN_REMOVE = pin_action(1103, {"session": "00"})
+PIN_FIRST = pin_action(1101, {"newcode": HASH, "session": "00"})
+PIN_ARM = pin_action(1104, {"value": 1, "session": "00"})
+PIN_DISARM = pin_action(1104, {"value": 0, "session": "00"})
+PIN_TICKETED = [(PIN_REMOVE, "pin_remove"), (PIN_FIRST, "pin_set"), (PIN_ARM, "pin_arm"), (PIN_DISARM, "pin_arm")]
+PIN_KINDS = ("pin", "pin_remove", "pin_set", "pin_arm", "map")
+
+
+# Deliberately changed with the PIN removal: 1100, 1103, 1104 and 1101 without oldcode were denied from every origin
+# in every form. Now one exact form of each is sent from INTERNAL (tests below); every other form stays denied
+# everywhere, whatever ticket exists.
 @pytest.mark.parametrize("piid, body", [
-    (1103, {"session": "00"}), (1103, {}), (1104, {"value": 1}), (1104, {"value": 0}),
-    (1101, {"oldcode": "ab", "session": "00"}), (1100, {}), (1105, {"oldcode": "ab"}),
+    (1103, {}), (1103, {"session": "00", "value": 1}), (1103, {"session": ""}), (1103, {"session": 5}),
+    (1103, {"oldcode": "ab", "session": "00"}), (1103, "not json"), (1103, '{"session":"00","session":"01"}'),
+    (1104, {"value": 1}), (1104, {"value": 0}), (1104, {"value": 2, "session": "00"}),
+    (1104, {"value": True, "session": "00"}), (1104, {"value": "1", "session": "00"}),
+    (1104, {"value": 1.0, "session": "00"}), (1104, {"value": -1, "session": "00"}), (1104, {"session": "00"}),
+    (1104, {"value": 1, "session": "00", "x": 1}),
+    (1101, {"oldcode": "ab", "session": "00"}), (1101, {"newcode": "cd", "session": "00"}), (1101, {"newcode": HASH}),
+    (1101, {"newcode": HASH.upper(), "session": "00"}), (1101, {"newcode": HASH, "session": "00", "lazymode": 0}),
+    (1101, {"newcode": HASH, "session": "a b"}), (1101, {"session": "00"}),
+    (1100, {}), (1100, {"session": "00", "x": 1}), (1100, {"session": "s" * 65}), (1100, {"session": None}),
+    (1100, {"value": 1, "session": "00"}),
+    (1105, {"oldcode": "ab"}), (1105, {"session": "00"}), (1099, {"session": "00"}),
     (1102, {"oldcode": "ab", "newcode": "cd", "session": "00"}),
 ])
-def test_b3_pin_piids_other_than_verify_denied_everywhere(guard, piid, body):
+def test_b3_pin_forms_denied_everywhere_whatever_the_ticket(guard, piid, body):
+    params = pin_action(piid, body)
     for origin in ORIGINS:
-        denied(guard, "action", pin_action(piid, body), origin, "R17")
-
-
-def test_b3_pin_removal_denied_even_with_a_ticket(guard):
-    for kind in ("pin", "map"):
-        params = pin_action(1103, {"session": "00"})
+        denied(guard, "action", params, origin, "R17")
+    for kind in PIN_KINDS:
         ticket(guard, kind, "action", params)
-        denied(guard, "action", params, INTERNAL, "R17")
+    for origin in ORIGINS:
+        denied(guard, "action", params, origin, "R17")
+
+
+def test_pin_state_read_is_internal_only_and_needs_no_ticket(guard):
+    assert guard.check("action", PIN_STATE, INTERNAL) == PIN_STATE
+    for origin in (RELAY, DEBUG):
+        denied(guard, "action", PIN_STATE, origin, "R17")
+
+
+@pytest.mark.parametrize("params, kind", PIN_TICKETED)
+def test_pin_removal_forms_need_their_own_ticket(guard, params, kind):
+    denied(guard, "action", params, INTERNAL, "R14")
+    for other in PIN_KINDS:
+        if other != kind:
+            ticket(guard, other, "action", params)
+            denied(guard, "action", params, INTERNAL, "R14")  # another kind opens nothing
+    ticket(guard, kind, "action", params)
+    assert guard.check("action", params, INTERNAL) == params  # control
+    denied(guard, "action", params, INTERNAL, "R14")  # one ticket, one call
+
+
+@pytest.mark.parametrize("params, kind", PIN_TICKETED)
+@pytest.mark.parametrize("origin", [RELAY, DEBUG])
+def test_pin_removal_forms_closed_to_the_relay_and_the_debug_endpoint(guard, params, kind, origin):
+    ticket(guard, kind, "action", params)
+    denied(guard, "action", params, origin, "R17")
+    assert guard.check("action", params, INTERNAL) == params  # the ticket survived the denied try
+
+
+def test_pin_ticket_covers_the_exact_params_only(guard):
+    ticket(guard, "pin_arm", "action", PIN_DISARM)
+    denied(guard, "action", PIN_ARM, INTERNAL, "R14")  # a disarm ticket does not arm
+    ticket(guard, "pin_remove", "action", PIN_REMOVE)
+    denied(guard, "action", pin_action(1103, {"session": "01"}), INTERNAL, "R14")  # another session
+    ticket(guard, "pin_set", "action", PIN_FIRST)
+    denied(guard, "action", pin_action(1101, {"newcode": "cd" * 32, "session": "00"}), INTERNAL, "R14")
+    denied(guard, "action", PIN_SET, INTERNAL, "R14")  # the first-set ticket does not open a PIN change
+    ticket(guard, "pin", "action", PIN_SET)
+    assert guard.check("action", PIN_SET, INTERNAL) == PIN_SET  # control: the change keeps its own kind
+
+
+def test_pin_tickets_expire(guard, clock):
+    ticket(guard, "pin_remove", "action", PIN_REMOVE)
+    clock.now += 121
+    denied(guard, "action", PIN_REMOVE, INTERNAL, "R14")
+
+
+def test_pin_canonical_text_is_what_was_read(guard):
+    spaced = pin_action(1104, '{ "value": 1, "session": "00" }')
+    ticket(guard, "pin_arm", "action", PIN_ARM)  # the ticket is over the canonical text
+    assert guard.check("action", spaced, INTERNAL) == PIN_ARM
 
 
 @pytest.mark.parametrize("body", [{"oldcode": "ab", "lazymode": 0, "session": "00"}, {"oldcode": "ab", "session": "00"},

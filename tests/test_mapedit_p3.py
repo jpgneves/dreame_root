@@ -200,11 +200,11 @@ def test_carpet_cleanset_taken_from_the_live_frame_when_the_saved_map_lacks_it(t
     tail = {k: v for k, v in P3.items() if k != "carpetcleanset"}
     e = env(tmp_path, tail=tail)
     assert e.post("/api/mapedit/carpets/cleanset", {"map_id": 7, "carpets": [[0, 6, 2, 0]]})[0] == 409
-    e.live = frame(7, {"fsm": 1, "carpetcleanset": P3["carpetcleanset"]})
+    e.live = frame(2, {"fsm": 1, "curid": 7, "carpetcleanset": P3["carpetcleanset"]})  # header id: a session counter
     assert e.post("/api/mapedit/carpets/cleanset", {"map_id": 7, "carpets": [[0, 6, 2, 0]]})[0] == 200
     assert e.edits()[-1]["inverse"] == {"carpetcleanset": [[0, 6, 1, 3]]}
     e.file.write_text(doc(tail) + " ")
-    e.live = frame(8, {"fsm": 1, "carpetcleanset": P3["carpetcleanset"]})  # another map's frame never counts
+    e.live = frame(7, {"fsm": 1, "curid": 8, "carpetcleanset": P3["carpetcleanset"]})  # another map's frame never counts
     assert e.post("/api/mapedit/carpets/cleanset", {"map_id": 7, "carpets": [[0, 6, 2, 0]]})[0] == 409
 
 

@@ -203,7 +203,7 @@ def test_page_uses_the_class_r_routes_it_offers(tmp_path):
 
 def test_page_uses_the_phase3_routes(tmp_path):
     used = set(calls())
-    for path in ("thresholds", "curtains", "low_lying", "carpets", "carpets/cleanset", "furniture"):
+    for path in ("thresholds", "curtains", "low_lying", "carpets", "carpets/cleanset", "furniture", "floor_plan/wall"):
         assert ("POST", "/api/mapedit/" + path) in used, path
     assert ("GET", "/api/mapedit/multi_floor") in used
     for path in ("create", "edit", "rename", "pin", "tasks", "delete"):
@@ -645,3 +645,28 @@ def test_furniture_is_passed_when_the_model_has_the_key(tmp_path, monkeypatch):
     real = mapdata.from_frame
     monkeypatch.setattr(mapdata, "from_frame", lambda fr: {**real(fr), "furniture": [item]})
     assert get_map(page.MapPage(lambda: p3_file(tmp_path), lambda: None))[1]["furniture"] == [item]
+
+
+def test_api_map_passes_the_floor_plan(tmp_path):
+    from test_mapedit_walls import WALLS_INFO
+    body = get_map(page.MapPage(lambda: p3_file(tmp_path, {**P3_TAIL, "walls_info": WALLS_INFO}), lambda: None))[1]
+    fp = body["floor_plan"]
+    assert [r["id"] for r in fp["rooms"]] == [1, 2, 3] and fp["doors"][0]["orig"] == [3000, 800, 3000, 1600]
+    json.dumps(body)
+    assert get_map(page.MapPage(lambda: p3_file(tmp_path), lambda: None))[1]["floor_plan"] is None  # section hidden
+
+
+def test_wall_list_and_move_body_in_node(tmp_path):
+    out = run_js(tmp_path, """(() => {
+      const seg = (o, now) => ({x0: now[0], y0: now[1], x1: now[2], y1: now[3], orig: o});
+      const fp = {rooms: [{id: 1, walls: [seg([0, 0, 0, 100], [50, 0, 50, 100]), seg([0, 100, 90, 100], [50, 100, 90, 100]),
+                                          seg([90, 100, 0, 0], [90, 100, 50, 0])]},
+                          {id: 2, walls: [seg([5, 5, 5, 9], [5, 5, 5, 9])]}], doors: []};
+      const walls = fpWalls(fp, new Set([2]));
+      return [walls.map(w => [w.key, w.n, w.vertical, w.pos, w.stored]), wallMoveBody(7, walls[0], 150),
+              fpWalls(null, new Set()).length];
+    })()""")
+    walls, body, none = out
+    # room 2 is hidden; the slanted wall cannot move; pos is where the wall is now, stored where it was drawn
+    assert walls == [["1:0", 1, True, 50, 0], ["1:1", 2, False, 100, 100]]
+    assert body == {"map_id": 7, "room": 1, "wall": [0, 0, 0, 100], "position": 150} and none == 0

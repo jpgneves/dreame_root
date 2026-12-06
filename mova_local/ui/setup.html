@@ -179,6 +179,59 @@
     <button type="button" id="btn-pin-change" disabled>Change the PIN</button>
     <p id="pin-change-msg" class="msg" aria-live="polite"></p>
   </div>
+
+  <div id="pin-remove" hidden>
+    <h3>Remove the camera PIN</h3>
+    <p>This part was built from the vendor app's code and has not been run on a robot yet.</p>
+    <p id="no-pin-state" class="msg" aria-live="polite"></p>
+    <button type="button" id="btn-pin-read">Ask the robot for its PIN state</button>
+    <p id="pin-read-msg" class="msg" aria-live="polite"></p>
+    <p>The robot checks the current PIN, then removes it and deletes the pictures it stores. After that no video
+       works (real time, clips, speech) until a PIN is set again. If the robot's answer is lost, the PIN state is
+       unknown and PIN checks stay stopped until you ask the robot for its PIN state. One removal or change per 10
+       minutes.</p>
+    <p id="pin-remove-gate" class="msg"></p>
+    <div class="field">
+      <label for="in-pin-remove">Type REMOVE to confirm</label>
+      <input id="in-pin-remove" type="text" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="field check">
+      <input id="in-pin-remove-ack" type="checkbox">
+      <label for="in-pin-remove-ack">I understand: no video until a PIN is set again, and the robot deletes its
+        pictures</label>
+    </div>
+    <button type="button" id="btn-pin-remove" disabled>Remove the PIN</button>
+    <p id="pin-remove-msg" class="msg" aria-live="polite"></p>
+
+    <h3>Button reset at the robot</h3>
+    <p>A robot may take a first PIN only after a step at the robot. Switch the button reset on, do the step, set
+       the PIN below, then switch it off. It stays on until you switch it off here. Switching it on is possible
+       only while the robot has no PIN, or after a removal whose outcome is unknown.</p>
+    <p id="pin-step" class="msg"></p>
+    <div class="row">
+      <button type="button" id="btn-pin-arm" disabled>Switch the button reset on</button>
+      <button type="button" id="btn-pin-disarm" disabled>Switch the button reset off</button>
+    </div>
+    <p id="pin-arm-msg" class="msg" aria-live="polite"></p>
+
+    <h3>Set a first PIN</h3>
+    <p>Possible only while the robot has no PIN. The robot gets the PIN, then checks it once.</p>
+    <p id="pin-set-gate" class="msg"></p>
+    <div class="field">
+      <label for="in-first-pin">PIN (4 digits)</label>
+      <input id="in-first-pin" type="password" inputmode="numeric" maxlength="4" autocomplete="off">
+    </div>
+    <div class="field">
+      <label for="in-first-pin-again">PIN again</label>
+      <input id="in-first-pin-again" type="password" inputmode="numeric" maxlength="4" autocomplete="off">
+    </div>
+    <div class="field check">
+      <input id="in-first-pin-stored" type="checkbox">
+      <label for="in-first-pin-stored">The PIN is saved in my password manager</label>
+    </div>
+    <button type="button" id="btn-pin-set" disabled>Set the PIN</button>
+    <p id="pin-set-msg" class="msg" aria-live="polite"></p>
+  </div>
 </section>
 </main>
 </body>

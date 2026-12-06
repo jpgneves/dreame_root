@@ -4,8 +4,8 @@ geometry the page draws (GET /api/map, GET /api/map/image).
 The page is plain HTML, CSS and vanilla JS with relative URLs only (ingress prefixes the path), served at the ingress
 root depth like the setup page: "/map", "/map.css", "/map.js". Loading it only reads; every change is a button press.
 It calls the routes of mapedit.MapEdit (class R incl. thresholds, curtains, low_lying, carpets, carpets/cleanset,
-furniture and GET multi_floor; vault; class X incl. x/multi_floor, which takes no typed name), rooms.Rooms (never
-order/clear's route), shortcuts.Shortcuts (delete with the typed name; no run route: running stays the
+furniture, floor_plan/wall and GET multi_floor; vault; class X incl. x/multi_floor, which takes no typed name),
+rooms.Rooms (never order/clear's route), shortcuts.Shortcuts (delete with the typed name; no run route: running stays the
 start_shortcut send_command), cruise.Cruise, settings.Settings' DND routes (never time_zone), the two GET routes
 below, and one route slice W adds. The robot-reading lists (shortcuts, cruise, DND) are read at page load and after
 their own actions only; 6.7 only on the "Read state" button.
@@ -29,8 +29,10 @@ GET /api/map (peer "ha"), the selected saved map of upload /9, the map MapEdit e
          # None: the current value is unknown, so the kind cannot be edited.
      "carpets": [{"id", "shape", "type", "box", "raw"}] | None,   # vw.addcpt as mapdata reads it
      "carpet_cleanset": [[from, id, type, bits], ...] | None,     # the saved map's, else the live frame's (same map)
-     "furniture": [Furniture] | None}  # mapdata's model key as it is (slice F); None: the map has no
+     "furniture": [Furniture] | None,  # mapdata's model key as it is (slice F); None: the map has no
                                          # funiture_info, so the page hides its furniture section
+     "floor_plan": {"rooms": [{"id", "walls": [Segment]}], "doors": [Segment]} | None}  # mapdata's model key
+                                         # (walls_info); None hides the walls-and-doors section
     With "map" false only "reason", "destructive_enabled" and "maps" are filled.
 GET /api/map/image (peer "ha"): the PNG of the same mapimg.build, so the numbers above match its pixels.
 
@@ -156,7 +158,8 @@ class MapPage:
                    walls=_boxes(model["walls"]), no_go=_boxes(model["no_go"]), no_mop=_boxes(model["no_mop"]),
                    charger=built.charger, robot=mapimg.vacuum_position(built, live, entities.on_dock(ctx.cache)),
                    live_frame_id=live.frame_id if live is not None else None, lists=lists(model),
-                   carpets=_carpets(model), carpet_cleanset=self._cleanset(model, entry, live))
+                   carpets=_carpets(model), carpet_cleanset=self._cleanset(model, entry, live),
+                   floor_plan=model["floor_plan"])
         if "furniture" in model:  # slice F's key (absent before F is merged); None or absent hides the section
             out["furniture"] = model["furniture"]
         return 200, out, {}

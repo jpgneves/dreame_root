@@ -47,6 +47,10 @@ Model = {
     "router": {"x", "y", "raw"} | None,  # `whmp` [T map.py:5007]; else `wrp` [unpinned]
     "furniture": [Furniture] | None,     # `funiture_info` (sic), saved maps on the mapfurniture_v2 branch (report
                                          # furniture.md §3; T map.py:5052-5080). None: absent (v1 or temporary map)
+    "floor_plan": None | {               # `walls_info`: the room outlines and doors the app's wall editor moves
+        "rooms": [{"id": int,            # (WallEditPage; the app reads it from the saved map only, live frames
+                   "walls": [Segment]}], # have none). Rooms and walls in tail order; a room's walls are a closed
+        "doors": [Segment]},             # chain. None: absent, or any part unreadable (an edit needs all of it)
     "raw": {tail key: value} | None,     # the tail value of every top-level key read above that is present
                                          # (inverse() reads it); None when the tail was not a JSON object
 }
@@ -87,6 +91,11 @@ Carpet   = {"id": int | None, "x0", "y0", "x1", "y1", "raw"}     # added/deleted
                                                                  # detected: id = the object key; polygon: bounding box
     added/deleted also carry "shape" (value 5: 0 rect, 1 ellipse whose values 0-3 are cx, cy, rx, ry; x0..y1 are then
     its bounding box) and "carpet_type" (value 6: 5 long, 6 short, 7 other), None when absent (map.md)
+Segment  = {"x0", "y0", "x1", "y1",                             # where it is now: the `_` coords when present (a
+            "orig": [x0, y0, x1, y1], "raw"}                     # moved item), else the stored ones; orig = stored
+    walls_info has the object form {"storeys": [{"rooms": [{"room_id", "walls": [{beg_pt_x, ..., (_beg_pt_x, ...)}]}],
+    "doors": [{..., beg_pt_x, ...}]}]} or the `fixVersion: 1` lists (storeys[0].r = [{"i", "w": [[type, 4 coords,
+    normal x, y(, 4 moved coords)]]}], d = [[type, id, status, 4 coords(, 4 moved)]]); both as the app reads them
 LowLying = {"id": int, "type": int | None, "hide": int | None,   # type 0 detected, 1 drawn; hide 1 by the robot,
             "roi": [x, y, ...] raw, "x0", "y0", "x1", "y1"}       # 2 by the user [T types.py:4323-4340]; box of roi
 Furniture = {                                                    # one funiture_info row (furniture.md §1, §3)
@@ -181,8 +190,8 @@ inverse_map_list(saved: SavedList, kind: str, map_id: int) -> dict | None
 
 TAIL_KINDS, LIST_KINDS: tuples of the kinds above.
 FURNITURE: {type: (name, default w, default h)}, the app's catalogue 1-25 (furniture.md §1, Common.FURNITURE_TYPE).
-    Furniture edits build their own inverse (mapedit.set_furniture): it depends on the change, not only on the
-    current value.
+    Furniture and floor-plan edits build their own inverse (mapedit.set_furniture, mapedit.move_wall): it depends on
+    the change, not only on the current value.
 UNPINNED: tuple of model paths whose item shape is not pinned (see the marks above); fill from the live probe.
 """
 import json
@@ -201,7 +210,7 @@ UNPINNED = ("rooms.*.cleanset.mode", "rooms.*.cleanset.mopping", "sequence[clean
 # Top-level tail keys the model reads (kept in "raw"); anything else is ignored.
 _READ = ("ris", "customeClean", "seg_inf", "cleanset", "delsr", "cleanareaorder", "cleanOrder", "vw", "vws",
          "curtain", "ct", "carpet_polygon", "carpet_info", "carpetcleanset", "ai_obstacle", "diff", "whmp", "wrp",
-         "sneak_areas", "sneak_areas_end", "asa", "hide_sneak", "funiture_info")
+         "sneak_areas", "sneak_areas_end", "asa", "hide_sneak", "funiture_info", "walls_info")
 SNEAK_AUTO, SNEAK_MANUAL = 0, 1  # sneak_areas item `type` [T types.py:4337]
 SNEAK_HIDDEN_BY_USER = 2  # item `hide`: 1 = hidden by the robot, 2 = hidden by the user [T types.py:4338]
 FURNITURE = {  # furniture.md §1 (app Common.FURNITURE_TYPE, names from furnite2d_N); default w × h in mm
@@ -364,6 +373,43 @@ def _obstacle(n, o):
             "index": _i(text(12)) if size >= 13 else None, "ignore": ignore if ignore is not None else 0, "raw": o}
 
 
+_PT = ("beg_pt_x", "beg_pt_y", "end_pt_x", "end_pt_y")
+
+
+def _segment(item, at):
+    """at: index of the first coordinate in a list item (fixVersion 1); moved coords are then values 7-10."""
+    if isinstance(item, dict):
+        orig, now = [item.get(k) for k in _PT], [item.get("_" + k) for k in _PT]
+        now = orig if now == [None] * 4 else now
+    elif isinstance(item, list) and len(item) in (7, 11):
+        orig = item[at:at + 4]
+        now = item[7:] or orig
+    else:
+        return None
+    if not all(_int(v) for v in orig + now):
+        return None
+    return {"x0": now[0], "y0": now[1], "x1": now[2], "y1": now[3], "orig": orig, "raw": item}
+
+
+def _floor_plan(info):
+    info = _dict(info) or {}
+    storey = _dict((_list(info.get("storeys")) or [None])[0]) or {}
+    compact = info.get("fixVersion") == 1
+    rooms, doors = (storey.get("r"), storey.get("d")) if compact else (storey.get("rooms"), storey.get("doors"))
+    if not (isinstance(rooms, list) and isinstance(doors, list)):
+        return None
+    out = {"rooms": [], "doors": [_segment(d, 3) for d in doors]}
+    for r in rooms:
+        r = _dict(r) or {}
+        rid, walls = (r.get("i"), r.get("w")) if compact else (r.get("room_id"), r.get("walls"))
+        if not (_int(rid) and isinstance(walls, list)):
+            return None
+        out["rooms"].append({"id": rid, "walls": [_segment(w, 1) for w in walls]})
+    if None in out["doors"] or any(None in r["walls"] for r in out["rooms"]):
+        return None
+    return out
+
+
 def _cleanset(tail):
     """{id: list} from `cleanset` (object or its JSON text) [T map.py:4520-4524]; None when absent or unreadable."""
     raw = tail.get("cleanset")
@@ -464,6 +510,7 @@ def decode(tail, room_ids=None):
         if router and len(router) > 1 and _num(router[0]) and _num(router[1]) else None,
         "furniture": None if not isinstance(furniture, list) else
         [f for f in (_furniture(n, r) for n, r in enumerate(furniture)) if f is not None],
+        "floor_plan": _floor_plan(tail.get("walls_info")) if "walls_info" in tail else None,
         "raw": {k: tail[k] for k in _READ if k in tail} if ok else None,
     }
 

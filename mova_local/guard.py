@@ -8,11 +8,17 @@ Phase 3 (PLAN3 §2):
 - R13: free keys add asa, hide_sneak; carpetmaterial and carpettassel are gone. cm must be an empty object with a
   plain int mapid, 0 <= mapid < 2**31, ticket or not (mapid -1 is the open temporary map; audit 06/12).
   Slice F adds mapfurniture_v2 and obstacleconfirm (furniture.md); the v1 mapfurniture/mfet form stays denied.
+  The wall editor adds wallInfoV3 and doorInfoV3 (WallEditPage); its v2 form wallInfoV2 stays denied.
 - R16: 28.13 and 28.35 (debug writes) join the engineering list.
 - R17: siid 10001 actions only aiid 1-5 (10001/7 is the debug vendor override), and no 10001 property is ever
-  written (audit 06/12). 10001/4 is one item. piid 1102 is the verify (keys a subset of oldcode, lazymode, session), internal only.
-  piid 1101 (PIN change) needs a "pin" ticket and exactly oldcode, newcode, session (strings). Every other piid,
-  1103 (remove PIN, deletes pictures) and 1104 (arm the button reset) included, is denied from every origin.
+  written (audit 06/12). 10001/4 is one item, internal only (never the relay or the debug endpoint).
+  piid 1102 is the verify (keys a subset of oldcode, lazymode, session).
+  piid 1101 with oldcode (PIN change) needs a "pin" ticket and exactly oldcode, newcode, session (strings).
+  PIN removal and first set (camera.py; the option camera_pin_remove), every body with a session and nothing extra:
+  piid 1100 (state read) exactly {session}; piid 1103 (remove the PIN, the robot deletes its pictures) exactly
+  {session} with a "pin_remove" ticket; piid 1101 without oldcode (first set) exactly {newcode: sha256 hex,
+  session} with a "pin_set" ticket; piid 1104 (arm the button reset) exactly {value: 0 or 1, session} with a
+  "pin_arm" ticket. Every other piid or form is denied from every origin.
   4/8 is internal only: one piid 10 item, {"cmd", "params"?}, cmd one of SHORTCUT_COMMANDS, params an object;
   EDIT_COMMAND needs params.type an int 1-4, and type 4 (delete, class X) needs a "shortcut" ticket.
 - R18: 6.7 (multi-floor) is written alone, value 0 or 1, with a "multi_floor" ticket (so internal only).
@@ -20,7 +26,7 @@ Phase 3 (PLAN3 §2):
   06/12), and 28 (automation) is denied from every origin.
 - R20: 10001/3 is one piid 9 item {"value": "40".."101", "session"?}; 7/2 `in` is empty or one piid 4 item 684-688;
   miIO.config_tz is internal only with exactly {"tz": an IANA-looking name}.
-Ticket kinds: map, restore, mapping, pin, shortcut, multi_floor (guard.issue_edit).
+Ticket kinds: map, restore, mapping, pin, pin_remove, pin_set, pin_arm, shortcut, multi_floor (guard.issue_edit).
 """
 import base64
 import binascii
@@ -63,7 +69,7 @@ RESTORE, RESTORE_DATA = (6, 10), (6, 16)
 FREE_KEYS = frozenset({"nsr", "cleanOrder", "cleanareaorder", "customeClean", "nsm", "asa", "hide_sneak",
                        "carpetcleanset", "delsr", "vw", "vws", "cpt", "curtain", "spoint", "tpoint", "obstacleignore",
                        "wrp", "nrism", "smra", "sm", "mapid", "RoomMopType", "addclean", "cr", "skipclean",
-                       "mapfurniture_v2", "obstacleconfirm"})
+                       "mapfurniture_v2", "obstacleconfirm", "wallInfoV3", "doorInfoV3"})
 TICKET_KEYS = frozenset({"msr", "dsrid", "cw", "cm"})
 FAST_MAPPING, MAPPING, MAPPING_FLAG = 21, 2, 3  # 4/1 piid 1 = 21, or piid 1 = 2 with piid 10 = "3"
 # R16: siid 28 health-check, alarm, shielding, test, demo, store and memory-reset switches (tables.py names)
@@ -71,14 +77,18 @@ ENGINEERING_SIID = 28
 ENGINEERING_PIIDS = frozenset({13, 23, 26, 31, 33, 34, 35, 41, 79, 85, 93, 94, 103, 108})  # 13, 35: debug (PLAN3)
 TICKET_TTL = 120.0
 MAX_DEPTH = 16  # inferred: map edits nest a few levels (objects of lists of lists); deeper is refused
-TICKET_KINDS = ("map", "restore", "mapping", "pin", "shortcut", "multi_floor")
+TICKET_KINDS = ("map", "restore", "mapping", "pin", "pin_remove", "pin_set", "pin_arm", "shortcut", "multi_floor")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 VAULT_NAME = OBJECT  # a map-vault file name: same shape as an upload object name, no path
 SETUP_FILE = "setup.json"  # R4a (a): keys tx_product_key, tx_device_name, tx_device_secret (base64 text)
 LICENCE_READ, CAMERA_PIN, SHORTCUTS = (10001, 5), (10001, 4), (4, 8)  # R17
-PIN_VERIFY, PIN_CHANGE = 1102, 1101  # 1100 first set, 1103 remove, 1104 arm reset: never sent (camera.md)
+PIN_VERIFY, PIN_CHANGE = 1102, 1101
+PIN_STATE, PIN_REMOVE, PIN_ARM = 1100, 1103, 1104  # state read, remove, arm the button reset (vendor app, Monitor)
 PIN_VERIFY_KEYS = {"oldcode", "lazymode", "session"}
 PIN_CHANGE_KEYS = {"oldcode", "newcode", "session"}
+# piid -> (exact keys, ticket kind) of the removal and first-set forms; 1101 here is the form without oldcode
+PIN_FORMS = {PIN_STATE: ({"session"}, None), PIN_REMOVE: ({"session"}, "pin_remove"),
+             PIN_CHANGE: ({"newcode", "session"}, "pin_set"), PIN_ARM: ({"value", "session"}, "pin_arm")}
 SHORTCUT_COMMANDS = ("EDIT_COMMAND", "GET_COMMANDS", "GET_COMMAND_BY_ID", "GET_COMMAND_AREA_IDS")  # tasks.md, the only 4
 SHORTCUT_DELETE = 4  # EDIT_COMMAND type 1 create, 2 edit, 3 rename, 4 delete
 MULTI_FLOOR = (6, 7)  # R18
@@ -218,8 +228,9 @@ class Guard:
     def issue_edit(self, kind, digest, name=None):
         """R14: allow one INTERNAL call within TICKET_TTL whose digest(method, params) is digest.
         kind: "map" (6/2 with msr, dsrid, cw or cm), "restore" (6.10; name = the vault file the URL must name),
-        "mapping" (4/1 fast mapping or mapping), "pin" (10001/4 piid 1101 PIN change), "shortcut" (4/8
-        EDIT_COMMAND type 4, delete), "multi_floor" (a 6.7 write)."""
+        "mapping" (4/1 fast mapping or mapping), "pin" (10001/4 piid 1101 PIN change), "pin_remove" (piid 1103),
+        "pin_set" (piid 1101 without oldcode), "pin_arm" (piid 1104), "shortcut" (4/8 EDIT_COMMAND type 4, delete),
+        "multi_floor" (a 6.7 write)."""
         if kind not in TICKET_KINDS or not isinstance(digest, str) or not DIGEST.fullmatch(digest):
             raise ValueError("unknown ticket kind or malformed digest")
         if (kind == "restore") != (name is not None) or (name is not None and not (
@@ -338,7 +349,8 @@ class Guard:
         return out
 
     def _camera_pin(self, items, origin, out):
-        """R17: one item; 1102 verify (internal), 1101 change (pin ticket, exact keys); nothing else."""
+        """R17: one item, internal only. 1102 verify; 1101 with oldcode: change (pin ticket, exact keys); the
+        PIN_FORMS (state read, removal, first set, arm), each an exact body with its own ticket; nothing else."""
         _deny_unless(origin == INTERNAL and len(items) == 1, "R17", "only the internal camera PIN verify is sent")
         piid, body = items[0]["piid"], _object(items[0]["value"])
         if piid == PIN_VERIFY:
@@ -348,11 +360,21 @@ class Guard:
                          "R17", "only the internal camera PIN verify is sent")
             out["in"] = [{"piid": PIN_VERIFY, "value": _compact(body)}]  # audit 06/12: publish what was read
             return
-        _deny_unless(piid == PIN_CHANGE and body is not None and set(body) == PIN_CHANGE_KEYS
-                     and all(isinstance(v, str) for v in body.values()), "R17",
-                     "this camera PIN action is never sent (1103 removes the PIN, 1104 arms the reset)")
-        out["in"] = [{"piid": PIN_CHANGE, "value": _compact(body)}]
-        self._tickets.pop(self._ticket("pin", "action", out, origin)[0])
+        if piid == PIN_CHANGE and body is not None and "oldcode" in body:
+            _deny_unless(set(body) == PIN_CHANGE_KEYS and all(isinstance(v, str) for v in body.values()), "R17",
+                         "a camera PIN change is exactly oldcode, newcode, session")
+            kind = "pin"
+        else:
+            keys, kind = PIN_FORMS.get(piid, (None, None))
+            _deny_unless(keys is not None and body is not None and set(body) == keys
+                         and isinstance(body["session"], str) and SESSION.fullmatch(body["session"])
+                         and (piid != PIN_CHANGE or (isinstance(body["newcode"], str)
+                                                     and DIGEST.fullmatch(body["newcode"])))
+                         and (piid != PIN_ARM or (type(body["value"]) is int and body["value"] in (0, 1))),
+                         "R17", "this camera PIN action is never sent in this form")
+        out["in"] = [{"piid": piid, "value": _compact(body)}]
+        if kind is not None:
+            self._tickets.pop(self._ticket(kind, "action", out, origin)[0])
 
     def _shortcut(self, items, origin, out):
         """R17: 4/8 internal only, one piid 10 {"cmd", "params"?}; deleting a shortcut needs a ticket."""

@@ -140,7 +140,7 @@ One call: action 6/2 with piid 4 = a compact JSON string [T dreame/device.py:648
 | Multi-floor maps on or off | `set_properties 6.7 = 0\|1`, alone | PLAN3 §2 | Phase 3: only through the ingress route `POST /api/mapedit/x/multi_floor` with guard ticket `multi_floor` (R18); "off" answers 409 unless /9 lists exactly one map. `GET /api/mapedit/multi_floor` reads it |
 | Merge rooms | `{"msr":[a,b,...],"mapid":id}` | [T dreame/device.py:7093-7116] | **X** (per-room settings are lost; undo is a split that will not give the old border). Phase 3: 2 to 20 rooms |
 | Split a room | `{"dsrid":[x0,y0,x1,y1,room],"mapid":id}` | [T dreame/device.py:7118-7145] | **X** |
-| Edit walls and doors | editor-built `walls_info` | [T dreame/device.py:6849-6884] | **X** [unpinned]. Not built: hidden in the app for this model [inferred] |
+| Edit walls and doors | editor-built `walls_info` | [T dreame/device.py:6849-6884] | R. Built in 0.3.2: `POST /api/mapedit/floor_plan/wall` (6/2 `wallInfoV3` + `doorInfoV3`, walls read from the saved map's `walls_info`). Live 06/12: a wall move was stored by the robot (new /9 within 2 s) and undone. The per-model config enables the wall editor; the earlier "hidden" reading came from the app's defaults |
 | Temporary map: save, discard, replace | `{"cw":5}`, `{"cw":0}`, `{"cw":1}` (+ `mapid`) | [T dreame/device.py:6931-6953] | **X** (replace overwrites a saved map) |
 | Delete map | `{"cm":{}}` (+ `"mapid"`) | [T dreame/device.py:6896-6929] | **X**. With multi-floor off it deletes every map (:6915-6916) |
 | Back up map | action 6/3, piid 4 = `"<map id>"`; progress in 6.14 | [T dreame/device.py:7049-7091] | H [inferred]; whether it replaces an older robot backup: Q2 |
@@ -175,7 +175,7 @@ Action `<siid>/1`, `in: []` [T button.py:38-186, dreame/types.py:1973-2021].
 | Feature | Call | Class | Without the cloud |
 |---|---|---|---|
 | Room and zone schedules (write) | 8.2, entry format of EXTRAS §3.4; phase 3 adds shortcut and CleanGenius entries and the selected map id (EXTRAS §3.6) | R | yes |
-| Cruise and pet-cruise schedules | 8.5, 8.6; delete 8/2, 8/3 | R | Phase 3: cruise (8.5) built in `cruise.py` (EXTRAS §3.10); pet cruise (8.6) not built. Write padding [unpinned] |
+| Cruise and pet-cruise schedules | 8.5, 8.6; delete 8/2, 8/3 | R | Phase 3: cruise (8.5) built in `cruise.py` (EXTRAS §3.10). There is no 8.6 or 8/3: the robot answers a read of 8.6 with code -1 (06/12) and the app's pet monitoring page writes 8.5. Write padding [unpinned] |
 | Live talk (hold to speak) | intercom start, then chunked FLV audio to the hub | H | yes, after §C (`/talk_live`) |
 | Voice assistant wake word, custom wake word, "GPT" assistant | 7.5, 7.10, 7.14, 7.20-7.23 | H | settings can be written; the assistant itself is a cloud service, so **no** [inferred]. Our push-to-talk assistant is the local replacement |
 | Human follow, video prompt level | 4.50 keys (A1); follow state 10001.110 | M | human follow: switch only, behaviour [unpinned]; the prompt is the select `video_prompt_level` (phase 3) |

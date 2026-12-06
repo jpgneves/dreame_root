@@ -33,6 +33,8 @@
     <li><span class="swatch low" aria-hidden="true"></span>Low-lying area: double outline, label L</li>
     <li><span class="swatch carpet" aria-hidden="true"></span>Carpet: hatched outline, label K</li>
     <li><span class="swatch furniture" aria-hidden="true"></span>Furniture: grey box with its name</li>
+    <li><span class="swatch fp-wall" aria-hidden="true"></span>Room outline (walls and doors): thin line, doors
+      thick; the picked wall is wider, its new position dashed</li>
     <li>Cruise points: small squares labelled P1, P2...</li>
     <li>Robot and dock: circles labelled Robot and Dock</li>
   </ul>
@@ -130,6 +132,23 @@
   <div class="row">
     <button type="button" id="furn-send">Send furniture changes</button>
     <button type="button" id="furn-discard">Discard furniture changes</button>
+  </div>
+</section>
+
+<section id="sec-walls" aria-labelledby="h-walls" hidden>
+  <h2 id="h-walls">Walls and doors</h2>
+  <p class="note">The room outlines the robot drew. Pick a wall and where it goes: x of an upright wall, y of a flat
+    one, in millimetres. As in the app it moves in 10 cm steps, at most 5 m from where the robot drew it, and never
+    past the next parallel wall. The same wall in the room next door, the walls joining it and a door on it move with
+    it (a door cannot move on its own). One wall per send; it can be undone below.</p>
+  <div class="row">
+    <label for="wall-pick">Wall</label>
+    <select id="wall-pick"></select>
+    <label for="wall-pos">New position (mm)</label>
+    <input id="wall-pos" type="number" step="100">
+    <button type="button" id="wall-minus">Minus 10 cm</button>
+    <button type="button" id="wall-plus">Plus 10 cm</button>
+    <button type="button" id="wall-send">Send wall move</button>
   </div>
 </section>
 

@@ -332,7 +332,10 @@ def test_change_route_commits_and_status_shows_no_secret(tmp_path):
         assert status == 200 and body == {"ok": True, "outcome": "changed"}
         status, body, _ = await hit(ob, "GET", "/api/setup/status")
         assert body["camera"] == {"wired": True, "pin_state": None, "pin_pending": False, "pin_change": True,
-                                  "pin_change_blocked": None}
+                                  "pin_change_blocked": None, "pin_remove": False,
+                                  "pin_remove_blocked": "the add-on option camera_pin_remove is off",
+                                  "pin_set_blocked": "the add-on option camera_pin_remove is off",
+                                  "no_pin": None, "armed": None, "reset_mode": None}
         text = json.dumps(body)
         assert all(s not in text for s in (OLD, NEW, h(OLD), h(NEW)))
         assert cam.pin == NEW and setup_json(cam)["camera_pin"] == NEW

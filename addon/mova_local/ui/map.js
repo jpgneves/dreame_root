@@ -386,6 +386,29 @@ async function loadTasks() {
 
 // ---------------------------------------------------------------- rendering
 
+// ---- walls and doors (the app's wall editor). The add-on works out what moves with a wall (the same wall in
+// every room, their neighbouring walls, the door on it); the page picks one wall and its new position.
+
+// The straight walls of the visible rooms. pos: where it is now (x of a vertical wall, y of a horizontal one);
+// stored: where the robot drew it.
+function fpWalls(fp, hidden) {
+  const out = [];
+  for (const r of fp ? fp.rooms : []) {
+    if (hidden.has(r.id)) continue;
+    r.walls.forEach((w, i) => {
+      const v = w.orig[0] === w.orig[2];
+      if (!v && w.orig[1] !== w.orig[3]) return;
+      out.push({key: r.id + ":" + i, room: r.id, n: i + 1, vertical: v, pos: v ? w.x0 : w.y0,
+                stored: v ? w.orig[0] : w.orig[1], seg: w});
+    });
+  }
+  return out;
+}
+
+function wallMoveBody(mapId, wall, position) {
+  return {map_id: mapId, room: wall.room, wall: wall.seg.orig.slice(), position};
+}
+
 function render() {
   const m = S.map, img = $("map-img");
   $("map-note").textContent = m && !m.map ? m.reason : "";
@@ -400,6 +423,7 @@ function render() {
   renderZones();
   renderCarpets();
   renderFurniture();
+  renderWalls();
   renderRooms();
   renderMaps();
   renderEdits();
@@ -487,6 +511,20 @@ function renderOverlay() {
     shape(svg, m, "rect", furnBox(f), 0, "furniture" + (f.op === "remove" ? " removed" : f.op ? " changed" : ""),
       f.name + (f.op ? " (" + f.op + ", not sent)" : ""), f.name);
   });
+  if (m.floor_plan) {
+    for (const r of m.floor_plan.rooms) {
+      for (const w of r.walls) shape(svg, m, "split", [w.x0, w.y0, w.x1, w.y1], 0, "fp-wall", "Room outline", null);
+    }
+    m.floor_plan.doors.forEach((d, i) => {
+      shape(svg, m, "split", [d.x0, d.y0, d.x1, d.y1], 0, "fp-door", "Door " + (i + 1), null);
+    });
+    const w = pickedWall(), to = w ? int("wall-pos") : null;
+    if (w) shape(svg, m, "split", [w.seg.x0, w.seg.y0, w.seg.x1, w.seg.y1], 0, "fp-wall picked", "Picked wall", null);
+    if (w && to !== null && to !== w.pos) {
+      const s = w.seg, b = w.vertical ? [to, s.y0, to, s.y1] : [s.x0, to, s.x1, to];
+      shape(svg, m, "split", b, 0, "fp-wall moved", "New position (not sent)", null);
+    }
+  }
   S.cruisePoints.forEach((pt, i) => {
     const p = toPx(m, pt[0], pt[1]), r = svgEl("rect", "cruise");
     r.setAttribute("x", p.x - fs / 4);
@@ -623,6 +661,30 @@ function renderFurniture() {
     list.append(li);
   });
   if (!S.furn.length) list.append(el("li", null, "No furniture on this map."));
+}
+
+function hiddenRooms() {
+  return new Set(rooms().filter(r => r.hidden).map(r => r.id));
+}
+
+function pickedWall() {
+  const fp = S.map && S.map.map ? S.map.floor_plan : null;
+  return fpWalls(fp, hiddenRooms()).find(w => w.key === $("wall-pick").value) || null;
+}
+
+function renderWalls() {
+  const fp = S.map && S.map.map ? S.map.floor_plan : null;
+  $("sec-walls").hidden = !fp;
+  fill("wall-pick", fpWalls(fp, hiddenRooms()).map(w => [w.key, (room(w.room) ? room(w.room).name : "Room " + w.room) +
+    ", wall " + w.n + ": " + (w.vertical ? "upright, x = " : "flat, y = ") + w.pos + " mm" +
+    (w.pos !== w.stored ? " (drawn at " + w.stored + ")" : "")]));
+  onWallPick();
+}
+
+function onWallPick() {
+  const w = pickedWall();
+  $("wall-pos").value = w ? w.pos : "";
+  renderOverlay();
 }
 
 function renderShortcuts() {
@@ -1115,6 +1177,25 @@ async function doCarpetCleanset(b) {
 
 // ---- furniture
 
+// ---- walls and doors
+
+async function doWallStep(step) {
+  const v = int("wall-pos");
+  if (v === null) return;
+  $("wall-pos").value = v + step;
+  renderOverlay();
+}
+
+async function doSendWall() {
+  const w = pickedWall(), to = int("wall-pos");
+  if (!w || to === null || to === w.pos) {
+    say("Pick a wall and a new position first.");
+    return;
+  }
+  await after(await post("api/mapedit/floor_plan/wall", wallMoveBody(S.map.map_id, w, to)),
+    "Wall move sent. The map shows it once the robot uploads it again (Reload).");
+}
+
 async function doFurnNudge(b) {
   moveFurniture(Number(b.dataset.n), Number(b.dataset.dx), Number(b.dataset.dy));
 }
@@ -1483,6 +1564,7 @@ const CLICKS = {
   "reload": refresh, "zones-send": doSendZones, "zones-discard": doDiscardZones, "shape-add": doAddShape,
   "thresholds-send": doSendThresholds, "curtains-send": doSendCurtains, "low-send": doSendLowLying,
   "carpets-send": doSendCarpets, "furn-send": doSendFurniture, "furn-discard": doFurnDiscard,
+  "wall-minus": () => doWallStep(-100), "wall-plus": () => doWallStep(100), "wall-send": doSendWall,
   "floors-send": doFloorsAll, "sc-reload": doTasksReload, "sc-create": doShortcutCreate, "sc-delete": doShortcutDelete,
   "cruise-reload": doTasksReload, "cruise-create": doCruiseCreate, "cruise-clear": doCruiseClear,
   "dnd-reload": doTasksReload, "dnd-add": doDndAdd, "mf-read": doMultiFloorRead, "mf-on": doMultiFloorOn,
@@ -1502,7 +1584,7 @@ const ROW_ACTIONS = {
 };
 const INPUTS = {
   "draw-mode": onMode, "x-merge-a": renderHints, "x-split-room": renderHints, "x-temp-action": renderHints,
-  "sc-delete-id": renderShortcutHint,
+  "sc-delete-id": renderShortcutHint, "wall-pick": onWallPick, "wall-pos": renderOverlay,
 };
 const POINTER = {
   "pointerdown": onDown, "pointermove": onMove, "pointerup": onUp, "pointercancel": onCancel,

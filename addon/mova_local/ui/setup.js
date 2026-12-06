@@ -71,12 +71,15 @@ function switchBlock(st, checks, restartPending) {
 // PLAN3 section 2: the camera PIN line of the status. Never shows a PIN (the status holds none).
 function pinText(cam) {
   if (!cam || !cam.wired) return "The camera is not available in this version of the add-on.";
+  if (cam.no_pin === "yes") return "The robot has no PIN: PIN checks are stopped and video is off until a first PIN is set.";
+  if (cam.no_pin) return "The PIN state is unknown after a removal attempt: PIN checks are stopped and video is off. " +
+    "Ask the robot for its PIN state.";
   const st = cam.pin_state;
   const pending = cam.pin_pending ? " A PIN change is not settled yet: open the video once to settle it." : "";
   if (!st) return "PIN checks are running." + pending;
   const left = Number.isInteger(st.fail) ? ` Tries left before the lock: ${Math.max(0, 5 - st.fail)}.` : "";
   const what = st.code === 3 ? "The robot says the camera is locked." : st.code === 1 ? "The robot rejected the PIN."
-    : "Neither PIN was accepted.";
+    : "The robot did not confirm the PIN.";
   return `${what} PIN checks are stopped and video is off.${left}` + pending;
 }
 
@@ -88,6 +91,65 @@ function pinBlock(cam, a, b, stored) {
   if (!/^[0-9]{4}$/.test(a)) return "Type a new PIN of 4 digits.";
   if (a !== b) return "The two PINs differ.";
   if (!stored) return "Save the new PIN in your password manager first, then tick the box.";
+  return "";
+}
+
+// PIN removal and first set: what the add-on has recorded, and what the robot last pushed about its buttons.
+function noPinText(cam) {
+  if (!cam || !cam.wired) return "";
+  if (!cam.no_pin) return "Recorded here: the robot has a PIN.";
+  const base = cam.no_pin === "yes" ? "Recorded here: the robot has no PIN."
+    : "Recorded here: a removal was sent and its outcome is unknown. Ask the robot for its PIN state.";
+  const armed = cam.armed === true ? " The button reset is on." : cam.armed === false ? " The button reset is off." : "";
+  const rm = cam.reset_mode ? ` Button state last reported by the robot: ${cam.reset_mode.value}, ` +
+    `${cam.reset_mode.age_s} s ago (1 means the buttons were pressed).`
+    : " No button state seen from the robot since the add-on started.";
+  return base + armed + rm;
+}
+
+// The answer of a PIN state read, in a sentence.
+function accessText(d) {
+  if (!d) return "";
+  const value = d.value === "no_pin" ? "The robot says no PIN is set."
+    : d.value === "locked" ? "The robot says the camera is locked."
+    : d.value === "remembered" ? "The robot says a PIN is set and remembered."
+    : "The robot says a PIN is set.";
+  const settled = d.settled === "removed" ? " The removal took: the stored PIN is gone."
+    : d.settled === "not_removed" ? " The removal did not take: the stored PIN stays and PIN checks run again."
+    : d.settled === "pin_set" ? " Recorded. If you set this PIN here, save it in step 2 and restart."
+    : d.value === "no_pin" && !d.no_pin ? " Nothing was removed here, so nothing changed."
+    : "";
+  return value + settled;
+}
+
+// The step at the robot the last PIN state read named (the vendor app's two instructions, in our words).
+function stepText(feature) {
+  const hold = "hold the Spot, Clean and Dock buttons together for 3 seconds";
+  return feature === "dock" ? "Step at the robot: press the Dock button 3 times quickly, then wait for its voice prompt."
+    : feature === "buttons" ? `Step at the robot: ${hold}, then wait for its voice prompt.`
+    : feature === "none" ? `The robot named no step: try to set the PIN without one. If it refuses, ${hold}.`
+    : "Ask the robot for its PIN state to see which step it wants.";
+}
+
+// "" when the removal may be sent, else why not.
+function removeBlock(cam, typed, ack) {
+  if (!cam || !cam.wired || !cam.pin_remove) return "The add-on option camera_pin_remove is off.";
+  if (cam.pin_remove_blocked) return cam.pin_remove_blocked;
+  if (cam.pin_state) return "Clear the stop first.";
+  if (cam.pin_pending) return "A PIN change is not settled yet: open the video once to settle it.";
+  if (typed !== "REMOVE") return "Type REMOVE to confirm.";
+  if (!ack) return "Tick the box first.";
+  return "";
+}
+
+// "" when a first PIN may be sent, else why not.
+function firstPinBlock(cam, a, b, stored) {
+  if (!cam || !cam.wired || !cam.pin_remove) return "The add-on option camera_pin_remove is off.";
+  if (cam.pin_set_blocked) return cam.pin_set_blocked;
+  if (cam.pin_state) return "Clear the stop first.";
+  if (!/^[0-9]{4}$/.test(a)) return "Type a PIN of 4 digits.";
+  if (a !== b) return "The two PINs differ.";
+  if (!stored) return "Save the PIN in your password manager first, then tick the box.";
   return "";
 }
 
@@ -126,7 +188,7 @@ async function post(path, body, asFile) {
 // ---------------------------------------------------------------- page state and rendering
 
 const S = {status: null, statusCode: 0, statusError: "", checks: null, checksCode: 0, names: [], token: null,
-           restartPending: false, fill: true};
+           restartPending: false, fill: true, access: null};
 
 function $(id) { return document.getElementById(id); }
 
@@ -259,6 +321,11 @@ function renderCamera() {
   say("pin-state", S.status ? pinText(cam) : "");
   $("btn-pin-clear").disabled = !(cam && cam.wired && cam.pin_state);
   $("pin-change").hidden = !(cam && cam.wired && cam.pin_change);
+  $("pin-remove").hidden = !(cam && cam.wired && cam.pin_remove);
+  say("no-pin-state", noPinText(cam));
+  say("pin-step", stepText(S.access && S.access.feature));
+  $("btn-pin-disarm").disabled = !(cam && cam.wired && cam.pin_remove);
+  $("btn-pin-arm").disabled = !(cam && cam.wired && cam.pin_remove && cam.no_pin);
 }
 
 function gate() {
@@ -266,6 +333,13 @@ function gate() {
   const pinWhy = pinBlock(cam, $("in-new-pin").value, $("in-new-pin-again").value, $("in-pin-stored").checked);
   say("pin-change-gate", pinWhy);
   $("btn-pin-change").disabled = !!pinWhy;
+  const removeWhy = removeBlock(cam, $("in-pin-remove").value, $("in-pin-remove-ack").checked);
+  say("pin-remove-gate", removeWhy);
+  $("btn-pin-remove").disabled = !!removeWhy;
+  const firstWhy = firstPinBlock(cam, $("in-first-pin").value, $("in-first-pin-again").value,
+                                 $("in-first-pin-stored").checked);
+  say("pin-set-gate", firstWhy);
+  $("btn-pin-set").disabled = !!firstWhy;
   const block = switchBlock(S.status, S.checks, S.restartPending);
   say("switch-gate", block || "Ready: the robot must be docked with no task open.");
   $("btn-switch").disabled = !!block || $("in-switch").value !== "SWITCH";
@@ -475,6 +549,60 @@ async function changePin() {
   render();
 }
 
+async function readPinState() {
+  busy("btn-pin-read", true);
+  say("pin-read-msg", "Asking the robot...");
+  const res = await post("api/setup/camera/pin_state", {});
+  S.access = res.status === 200 ? res.data : null;
+  say("pin-read-msg", res.status === 200 ? accessText(res.data) : why(res));
+  await loadStatus();
+  render();
+  busy("btn-pin-read", false);
+}
+
+async function removePin() {
+  const typed = $("in-pin-remove").value, ack = $("in-pin-remove-ack").checked;
+  if (removeBlock(S.status && S.status.camera, typed, ack)) return;
+  busy("btn-pin-remove", true);
+  say("pin-remove-msg", "Removing the PIN on the robot...");
+  const res = await post("api/setup/camera/pin_remove", {confirm: typed, video_off_and_pictures_deleted: ack});
+  $("in-pin-remove").value = "";
+  $("in-pin-remove-ack").checked = false;
+  say("pin-remove-msg", res.status === 200 ? "The robot removed the PIN. Video is off until a first PIN is set."
+    : why(res));
+  await loadStatus();
+  render();
+}
+
+async function armReset(armed) {
+  busy("btn-pin-arm", true);
+  busy("btn-pin-disarm", true);
+  const res = await post("api/setup/camera/pin_arm", {armed});
+  say("pin-arm-msg", res.status === 200 ? (armed ? "The button reset is on: do the step at the robot now."
+    : "The button reset is off.") : why(res));
+  await loadStatus();
+  render();
+}
+
+async function armOn() { await armReset(true); }
+
+async function armOff() { await armReset(false); }
+
+async function setFirstPin() {
+  const a = $("in-first-pin").value, b = $("in-first-pin-again").value, stored = $("in-first-pin-stored").checked;
+  if (firstPinBlock(S.status && S.status.camera, a, b, stored)) return;
+  busy("btn-pin-set", true);
+  say("pin-set-msg", "Setting the PIN on the robot...");
+  const res = await post("api/setup/camera/pin_set", {new_pin: a, new_pin_again: b, stored_in_password_manager: stored});
+  $("in-first-pin").value = "";
+  $("in-first-pin-again").value = "";
+  $("in-first-pin-stored").checked = false;
+  say("pin-set-msg", res.status === 200 ? "The robot uses this PIN; it is saved here too. Switch the button reset " +
+    "off if you switched it on." : why(res));
+  await loadStatus();
+  render();
+}
+
 async function doRollback() {
   const typed = $("in-rollback").value;
   if (typed !== "ROLLBACK") return;
@@ -492,11 +620,14 @@ const CLICKS = {
   "btn-cert-upload": uploadCert, "btn-cert-paths": certPaths, "btn-backup": takeBackup,
   "btn-download": downloadBackup, "btn-generate": generate, "btn-restart": restartAddon,
   "btn-restart-top": restartAddon, "btn-switch": doSwitch, "btn-rollback": doRollback,
-  "btn-pin-clear": clearPinStop, "btn-pin-change": changePin,
+  "btn-pin-clear": clearPinStop, "btn-pin-change": changePin, "btn-pin-read": readPinState,
+  "btn-pin-remove": removePin, "btn-pin-arm": armOn, "btn-pin-disarm": armOff, "btn-pin-set": setFirstPin,
 };
 
 const INPUTS = {
   "in-switch": gate, "in-rollback": gate, "in-new-pin": gate, "in-new-pin-again": gate, "in-pin-stored": gate,
+  "in-pin-remove": gate, "in-pin-remove-ack": gate, "in-first-pin": gate, "in-first-pin-again": gate,
+  "in-first-pin-stored": gate,
 };
 
 function wire() {
