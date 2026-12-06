@@ -8,7 +8,7 @@ This project is not affiliated with MOVA or Dreame. Use it at your own risk.
 
 ## Status
 
-Version 0.3.0. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
+Version 0.3.1. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
 
 Checked on the real robot through the add-on's own entities (versions 0.1.9 and 0.2.0), with its internet access blocked:
 
@@ -27,7 +27,7 @@ Checked on the real robot through the add-on's own entities (versions 0.1.9 and 
 
 Checked with version 0.1 through the Tasshack integration, and not run again since: mop wash pause and resume, mop drying start and stop, obstacle photos (uploaded once, later views from the add-on's copy), near-live camera clips (H.264, 864x480, 15 fps), voice packs from `/share`, and text spoken through the robot's speaker with a push-to-talk assistant (these two used a separate hub add-on).
 
-Tested on the real robot with version 0.3.0 (06/12/2026). Every map edit ran on the saved map with a backup taken first, and was undone or restored afterwards:
+Tested on the real robot with versions 0.3.0 and 0.3.1 (06/12/2026). Every map edit ran on the saved map with a backup taken first, and was undone or restored afterwards:
 
 - Map edits: no-go zones, thresholds, impassable thresholds and ramps, curtains, low-lying areas, carpets (add), furniture (add, move, remove), room type and floor material. Each one was read back from the map the robot uploaded, then undone.
 - Map merge, split and restore, behind `map_destructive`. After the restore, the rooms, zones, thresholds, carpets and furniture matched the backup.
@@ -37,12 +37,13 @@ Tested on the real robot with version 0.3.0 (06/12/2026). Every map edit ran on 
 - Settings: dust bag drying time, high-frequency auto-empty and its area, detergents, obstacle crossing mode, carpet cleaning, stain and dynamic obstacle cleaning, video prompt level, extra Do Not Disturb periods, the time zone, and the multi-floor setting.
 - Camera PIN change (old to new and back). Real-time video worked after each change.
 - The five pet sounds: the robot answered each one with code 0.
+- Video fill light: automatic off, a manual level, automatic on again, each read back from the robot.
 
 Not tested live:
 
 - Remapping and map delete. Testing them would mean mapping the house again.
 - Saving or discarding a temporary map, carpet cleaning settings (this map has none) and removing a carpet.
-- Video fill light and the voice language list.
+- The voice language list.
 - Finding the Mosquitto broker add-on by itself. The test install uses its own broker, set in `mqtt_host`.
 - The add-on's own DNS server (option `dns`). The test install uses its own DNS server.
 - Mop again, skip current area and find pet.
@@ -51,6 +52,7 @@ Known limits:
 
 - The robot sends no real-time video while Do Not Disturb is on.
 - After an add-on restart, real-time video comes back in two to six minutes, once the robot's video service reconnects. The setup page's video check stays red until then.
+- Real-time video sometimes opens with no picture: the robot accepts the request and sends no frames. It happened several times on the test day and worked again later without any change. The cause is not known.
 - Per-room settings and the cleaning order disappeared once during these tests. Merge, split, restore and a stopped mapping run all happened in that window, and which one cleared them is not known. Write them down before any `map_destructive` edit and set them again afterwards.
 - Changing a room's type clears that room's floor material on the robot. Set the floor again afterwards.
 - The robot keeps tassels off carpets, sets the room of new furniture itself and snaps furniture to its grid.

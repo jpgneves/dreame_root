@@ -291,7 +291,7 @@ Routes (peer class `ha`):
 - `POST /api/settings/time_zone` with `{}`: HA core's own `time_zone` (`/api/config` through the Supervisor) as `miIO.config_tz {"tz": name}`, validated by guard R20. No zone from the caller reaches the robot.
 
 ### 5.9 Camera and tease-pet providers, phase 3 (`camera.FillLight`, `teasepet.py`; `all` set)
-Tease-pet sounds live-tested 06/12 (code 0 for all five, 4.22 unchanged). Fill light not live-tested (no video during the test). Calls and rules: EXTRAS §4.8 and §4.9.
+Tease-pet sounds live-tested 06/12 (code 0 for all five, 4.22 unchanged). Fill light live-tested 06/12 (auto off = 40, level 60, auto on = 101). Calls and rules: EXTRAS §4.8 and §4.9.
 
 | Suffix | Component | Property / call | Exists when | Available when |
 |---|---|---|---|---|

@@ -33,7 +33,7 @@ Tasks (tasks.md AddTaskNewPage): a list of 1..MAX_STEPS steps, each a list of 1.
     room  [room (-1 whole house, else a room of the map), suction 0..3, water 1..32, times 1..3,
            clean type 0 vacuum | 1 mop | 2 both | 3 mop after vacuum, route | water << 4 | mop effect << 8, mop temp 0..1]
     zone  [-2, suction, water, times, clean type, x0, y0, x1, y1, index, packed, mop temp]
-Room items need a map to check the room ids: the live map (ctx.map) when it has rooms, else the selected saved map (saved_model());
+Room items need a map to check the room ids: the selected saved map (saved_model()), else the live map (ctx.map);
 with neither they answer 409.
 
 Rate: every EDIT_COMMAND shares the key EDIT_KEY, one per EDIT_PERIOD s (PLAN3 §2); reads use READ_KEY.
@@ -145,9 +145,9 @@ def _tasks(ctx, tasks, saved_model=lambda: None):
         400, f"tasks: 1 to {MAX_STEPS} steps of 1 to {MAX_ITEMS} room or zone items (see the module docstring)")
     rooms = {i[0] for step in tasks for i in step if i[0] > 0}
     if rooms:
-        m = ctx.map
-        if not (isinstance(m, dict) and m.get("raw") is not None and m.get("rooms")):
-            m = saved_model()  # no live frame, or a docked one (sent after a map edit) without rooms: the saved map's
+        m = saved_model()  # the saved map names the rooms; a docked live frame can list none, or only some
+        if not (isinstance(m, dict) and m.get("raw") is not None):
+            m = ctx.map
         _need(isinstance(m, dict) and m.get("raw") is not None, 409, "no map yet: room ids cannot be checked")
         missing = sorted(r for r in rooms if str(r) not in m["rooms"])
         _need(not missing, 400, f"rooms not on the current map: {missing}")
@@ -180,7 +180,6 @@ class Shortcuts:
     def __init__(self, guard, store, map_id=lambda: None, saved_model=lambda: None):
         self.guard, self.store, self.map_id, self.saved_model = guard, store, map_id, saved_model
         self._lock = asyncio.Lock()  # one read-check-edit at a time
-        self._jobs = set()
         r = "/api/shortcuts"
         self.routes = {
             ("GET", r): (self._route(self._list), "ha"),
@@ -265,13 +264,19 @@ class Shortcuts:
         return {"shortcuts": lst, "max": MAX_SHORTCUTS, "map_id": self.map_id()}
 
     async def _run(self, ctx, body):
-        """Starts a shortcut: the vacuum's send_command start_shortcut path (tasks.py, 4/1 status 25), in the
-        background as there, since it may wait for the task's end to put CleanGenius back. Class M: the robot moves."""
+        """Starts a shortcut with tasks.py's start_shortcut call (4/1 status 25), awaited: a refusal, the task rate
+        limit (429) or a robot error reaches the caller. start_shortcut is not a CleanGenius task, so nothing waits
+        for the task's end. Class M: the robot moves."""
         _keys(body, {"id"})
         sid = self._find(await self._items(ctx), body["id"])["id"]
-        job = asyncio.get_running_loop().create_task(tasks._run("start_shortcut", ctx, {"id": sid}))
-        self._jobs.add(job)  # keeps the task alive until it ends
-        job.add_done_callback(self._jobs.discard)
+        try:
+            value = tasks.payload("start_shortcut", {"id": sid}, ctx.cache)
+        except tasks.Refused as e:
+            raise Refused(409, f"start refused: {e}") from None
+        result = await ctx.call("action", {"siid": tasks.CLEAN[0], "aiid": tasks.CLEAN[1], "in": [
+            {"piid": 1, "value": tasks.STATUS["start_shortcut"]}, {"piid": 10, "value": value}]},
+            key=tasks.TASK_KEY, period=tasks.CLEAN_PERIOD)
+        _need(isinstance(result, dict) and result.get("code") == 0, 502, "the robot refused the start")
         return {"id": sid, "sent": True}
 
     async def _get_tasks(self, ctx, body):

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from test_cloud_api import run
 
+from mova_local.commands import RateLimited
 from mova_local import guard as guard_mod
 from mova_local import mapdata, shortcuts
 from mova_local.guard import Denied, Guard
@@ -154,6 +155,9 @@ def test_create_refusals(prov):
     assert do(prov, ctx, "/api/shortcuts/create", {"name": "n3", "tasks": [[[9, 1, 20, 1, 0, 33, 0]]]})[0] == 400
     ctx.map = {**live, "rooms": {}}  # a docked frame after a map edit carries no rooms: the saved map still answers
     assert do(prov, ctx, "/api/shortcuts/create", {"name": "n4", "tasks": [[ROOM]]})[0] == 200
+    ctx.map = {**live, "rooms": {"9": {}}}  # a docked frame listing other rooms only: the saved map still answers
+    assert do(prov, ctx, "/api/shortcuts/create", {"name": "n5", "tasks": [[ROOM]]})[0] == 200
+    assert do(prov, ctx, "/api/shortcuts/create", {"name": "n6", "tasks": [[[9, 1, 20, 1, 0, 33, 0]]]})[0] == 400
 
 
 BAD_TASKS = [[], [[]], "x", [[ROOM[:6]]], [[ROOM + [0]]], [[[0] + ROOM[1:]]], [[[256] + ROOM[1:]]],
@@ -362,11 +366,7 @@ def test_run_starts_the_shortcut_through_the_start_shortcut_path(tmp_path, prov)
     h, cls = prov.routes[("POST", "/api/shortcuts/run")]
     assert cls == "ha"
 
-    async def go():
-        answer = await h(ctx, SimpleNamespace(query=""), {"id": 34})
-        await asyncio.gather(*prov._jobs)
-        return answer
-    status, body, _ = asyncio.run(go())
+    status, body, _ = asyncio.run(h(ctx, SimpleNamespace(query=""), {"id": 34}))
     assert status == 200 and body == {"ok": True, "id": 34, "sent": True}
     (start,) = [c[1] for c in ctx.calls if c[0] == "action"]
     assert start["in"] == [{"piid": 1, "value": 25}, {"piid": 10, "value": "34"}]
@@ -374,3 +374,17 @@ def test_run_starts_the_shortcut_through_the_start_shortcut_path(tmp_path, prov)
         ctx.calls.clear()
         assert do(prov, ctx, "/api/shortcuts/run", body)[0] == want, body
         assert not [c for c in ctx.calls if c[0] == "action"]
+
+    class Fails(RunCtx):  # the answer is the robot's: a refused start is not "sent"
+        async def call(self, method, params, key=None, period=1.0):
+            if method == "action" and (params["siid"], params["aiid"]) == (4, 1):
+                if self.limited:
+                    raise RateLimited()
+                return {"code": -1}
+            return await super().call(method, params, key, period)
+    bad = Fails()
+    bad.cache, bad.limited = ctx.cache, False
+    assert do(prov, bad, "/api/shortcuts/run", {"id": 34})[0] == 502
+    bad.limited = True
+    with pytest.raises(RateLimited):  # web.py answers 429
+        do(prov, bad, "/api/shortcuts/run", {"id": 34})

@@ -374,7 +374,7 @@ Five buttons, `button.<P>_tease_pet_meow`, `_woof`, `_footsteps`, `_purring`, `_
 - Live-tested 06/12: all five sounds answered code 0.
 
 ### 4.9 Video fill light (phase 3, `camera.FillLight`)
-Number `<P>_video_fill_light` (40..100 %) and switch `<P>_video_fill_light_auto` (on = `"101"`, off = `"40"`). Write: action 10001/3 piid 9 with the JSON string `{"session": <viewer session>, "value": "40".."101"}`, then one read of 10001.9 (report camera.md; Tasshack `device.py:6171-6182`). Guard R20 denies a missing session, so both entities are available only while a real-time viewer is open. They exist once 10001.9 has been read. Not live-tested.
+Number `<P>_video_fill_light` (40..100 %) and switch `<P>_video_fill_light_auto` (on = `"101"`, off = `"40"`). Write: action 10001/3 piid 9 with the JSON string `{"session": <viewer session>, "value": "40".."101"}`, then one read of 10001.9 (report camera.md; Tasshack `device.py:6171-6182`). Guard R20 denies a missing session, so both entities are available only while a real-time viewer is open. They exist once 10001.9 has been read. Live-tested 06/12.
 
 ## 5. Voice packs
 
