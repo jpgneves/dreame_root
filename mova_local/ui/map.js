@@ -1186,6 +1186,11 @@ async function doWallStep(step) {
   renderOverlay();
 }
 
+async function doResetWalls() {
+  await after(await post("api/mapedit/floor_plan/reset", {map_id: S.map.map_id}),
+    "Walls reset sent. The map shows it once the robot uploads it again (Reload).");
+}
+
 async function doSendWall() {
   const w = pickedWall(), to = int("wall-pos");
   if (!w || to === null || to === w.pos) {
@@ -1564,7 +1569,7 @@ const CLICKS = {
   "reload": refresh, "zones-send": doSendZones, "zones-discard": doDiscardZones, "shape-add": doAddShape,
   "thresholds-send": doSendThresholds, "curtains-send": doSendCurtains, "low-send": doSendLowLying,
   "carpets-send": doSendCarpets, "furn-send": doSendFurniture, "furn-discard": doFurnDiscard,
-  "wall-minus": () => doWallStep(-100), "wall-plus": () => doWallStep(100), "wall-send": doSendWall,
+  "wall-minus": () => doWallStep(-100), "wall-plus": () => doWallStep(100), "wall-send": doSendWall, "wall-reset": doResetWalls,
   "floors-send": doFloorsAll, "sc-reload": doTasksReload, "sc-create": doShortcutCreate, "sc-delete": doShortcutDelete,
   "cruise-reload": doTasksReload, "cruise-create": doCruiseCreate, "cruise-clear": doCruiseClear,
   "dnd-reload": doTasksReload, "dnd-add": doDndAdd, "mf-read": doMultiFloorRead, "mf-on": doMultiFloorOn,

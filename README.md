@@ -8,7 +8,7 @@ This project is not affiliated with MOVA or Dreame. Use it at your own risk.
 
 ## Status
 
-Version 0.3.2. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
+Version 0.3.3. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
 
 Checked on the real robot through the add-on's own entities (versions 0.1.9 and 0.2.0), with its internet access blocked:
 
@@ -27,10 +27,10 @@ Checked on the real robot through the add-on's own entities (versions 0.1.9 and 
 
 Checked with version 0.1 through the Tasshack integration, and not run again since: mop wash pause and resume, mop drying start and stop, obstacle photos (uploaded once, later views from the add-on's copy), near-live camera clips (H.264, 864x480, 15 fps), voice packs from `/share`, and text spoken through the robot's speaker with a push-to-talk assistant (these two used a separate hub add-on).
 
-Tested on the real robot with versions 0.3.0 and 0.3.1 (06/12/2026). Every map edit ran on the saved map with a backup taken first, and was undone or restored afterwards:
+Tested on the real robot with versions 0.3.0 to 0.3.3 (06/12/2026). Every map edit ran on the saved map with a backup taken first, and was undone or restored afterwards:
 
 - Map edits: no-go zones, thresholds, impassable thresholds and ramps, curtains, low-lying areas, carpets (add), furniture (add, move, remove), room type and floor material. Each one was read back from the map the robot uploaded, then undone.
-- Walls: one wall moved by 10 cm, read back from the robot's map in both rooms that share it, then undone. A wall with a door on it was moved too: the door moved with it, and undo put both back.
+- Walls: one wall moved by 10 cm, read back from the robot's map in both rooms that share it, then undone. A wall with a door on it was moved too: the door moved with it, and undo put both back. The reset button put a moved wall back.
 - Map merge, split and restore, behind `map_destructive`. After the restore, the rooms, zones, thresholds, carpets and furniture matched the backup.
 - Per-room settings and the cleaning order, read back from the robot's own map frames.
 - Shortcuts: create, rename, pin, edit, run (from the map page's Run button and from Home Assistant) and delete.
@@ -39,6 +39,7 @@ Tested on the real robot with versions 0.3.0 and 0.3.1 (06/12/2026). Every map e
 - Camera PIN change (old to new and back). Real-time video worked after each change.
 - Camera PIN removal and a first PIN set, behind `camera_pin_remove`, run once: the PIN state read, the removal (the robot answered "ok" and then reported no PIN), arming the button reset, three taps on the robot's Dock button (the robot's reset state went from 2 to 1), the first PIN set and its check, and disarming. Real-time video stayed without a picture until the add-on was restarted, then worked.
 - Carpet removal by id, the voice assistant language (changed and changed back), and "skip current area" during a room clean (the robot went back to the dock).
+- Carpet settings on an added carpet (set and read back from the robot), a carpet mask (stored in the robot's saved map, then cleared), and find pet started from the dock (the robot went searching and came back when stopped).
 - The five pet sounds: the robot answered each one with code 0.
 - Video fill light: automatic off, a manual level, automatic on again, each read back from the robot.
 
@@ -46,9 +47,7 @@ Not tested live:
 
 - Remapping and map delete. Testing them would mean mapping the house again.
 - Saving or discarding a temporary map.
-- Carpet cleaning settings: the route answers "unknown" on the test robot, and the cause was not found. Carpet masks: the robot accepted one, but it was not read back.
-- Find pet: the robot answered code 0 while it was returning to the dock and did not start a search.
-- Mop again: nothing is sent while the robot is docked, because a docked robot does not answer the map request this button relies on.
+- Mop again: nothing is sent while the robot is docked. The button needs the dirty areas of a mopping run, and a docked robot does not answer the map request it relies on.
 - Finding the Mosquitto broker add-on by itself. The test install uses its own broker, set in `mqtt_host`.
 - The add-on's own DNS server (option `dns`). The test install uses its own DNS server.
 
@@ -75,7 +74,9 @@ Settings and camera: extra Do Not Disturb periods, high-frequency auto-empty wit
 
 Added in 0.3.2: moving walls on the map page, as the vendor app's wall editor does (the app has no separate door edit: a door moves with its wall), and camera PIN removal with a first PIN set on the setup page, behind `camera_pin_remove`.
 
-Not built: the device album (photos the robot takes on cruises and of pets), and the automation page, which the vendor app only opens from its debug page and its AI chat. The vendor app's pet monitoring cruise is the cruise schedule feature above; the robot has no separate setting for it.
+Added in 0.3.3: the wall editor's reset (every moved wall back where the robot drew it), and carpet settings now work while the robot is docked.
+
+Not built: the device album (photos the robot takes on cruises and of pets). The vendor app gets the file list from the vendor cloud, and no call that asks the robot for it is known. The automation page is not built either: the vendor app opens it only from a debug page, or for accounts on a vendor list, so it is not a feature of this robot. The vendor app's pet monitoring cruise is the cruise schedule feature above; the robot has no separate setting for it.
 
 ## What you need
 

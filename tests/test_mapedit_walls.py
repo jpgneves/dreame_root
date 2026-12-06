@@ -212,3 +212,22 @@ def test_a_refused_move_is_voided_and_not_undoable(tmp_path):
     e.ctx.out = [{"piid": 6, "value": 1}]
     assert post(e, room=1, wall=SHARED, position=3500)[0] == 502
     assert e.post("/api/mapedit/undo", {})[0] == 409
+
+
+def test_reset_sends_every_moved_wall_and_door_back_to_its_stored_coords():
+    info = copy.deepcopy(WALLS_INFO)
+    rooms = info["storeys"][0]["rooms"]
+    rooms[0]["walls"][1].update({"_beg_pt_x": 3500, "_beg_pt_y": 0, "_end_pt_x": 3500, "_end_pt_y": 2000})
+    info["storeys"][0]["doors"][0].update({"_beg_pt_x": 3500, "_beg_pt_y": 800, "_end_pt_x": 3500, "_end_pt_y": 1600})
+    m = model(info)
+    assert [w["orig"] for r in m["floor_plan"]["rooms"] for w in r["walls"]
+            if [w["x0"], w["y0"], w["x1"], w["y1"]] != w["orig"]] == [SHARED]  # the fixture reads as one moved wall
+    payload, inverse = mapedit.reset_walls(m)
+    assert payload == {"wallInfoV3": [{"i": 1, "w": [SHARED + SHARED]}],
+                       "doorInfoV3": [[3000, 800, 3000, 1600, 3000, 800, 3000, 1600]]}
+    assert inverse == {"wallInfoV3": [{"i": 1, "w": [SHARED + [3500, 0, 3500, 2000]]}],
+                       "doorInfoV3": [[3000, 800, 3000, 1600, 3500, 800, 3500, 1600]]}
+    with pytest.raises(mapedit.Refused) as e:
+        mapedit.reset_walls(model())  # nothing moved
+    assert e.value.status == 409
+    assert mapedit.reset_walls(model(info, hidden=(1,)))[0]["wallInfoV3"] == []  # a hidden room's walls stay

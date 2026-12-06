@@ -203,7 +203,7 @@ def test_page_uses_the_class_r_routes_it_offers(tmp_path):
 
 def test_page_uses_the_phase3_routes(tmp_path):
     used = set(calls())
-    for path in ("thresholds", "curtains", "low_lying", "carpets", "carpets/cleanset", "furniture", "floor_plan/wall"):
+    for path in ("thresholds", "curtains", "low_lying", "carpets", "carpets/cleanset", "furniture", "floor_plan/wall", "floor_plan/reset"):
         assert ("POST", "/api/mapedit/" + path) in used, path
     assert ("GET", "/api/mapedit/multi_floor") in used
     for path in ("create", "edit", "rename", "pin", "tasks", "delete"):
@@ -631,9 +631,9 @@ def test_lists_are_none_when_the_current_value_is_unknown():
 def test_carpet_cleanset_falls_back_to_the_live_frame_of_the_same_map(tmp_path):
     tail = {k: v for k, v in P3_TAIL.items() if k != "carpetcleanset"}
     f = p3_file(tmp_path, tail)
-    live = frame(7, {"carpetcleanset": [[0, 9, 6, -1]]})
+    live = frame(2, {"curid": "7", "carpetcleanset": [[0, 9, 6, -1]]})  # header id: a session counter
     assert get_map(page.MapPage(lambda: f, lambda: live))[1]["carpet_cleanset"] == [[0, 9, 6, -1]]
-    other = frame(8, {"carpetcleanset": [[0, 9, 6, -1]]})
+    other = frame(7, {"curid": 8, "carpetcleanset": [[0, 9, 6, -1]]})
     assert get_map(page.MapPage(lambda: f, lambda: other))[1]["carpet_cleanset"] is None
 
 

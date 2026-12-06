@@ -50,6 +50,8 @@ Class R routes (peer class "ha"; POST bodies are JSON objects, unknown keys refu
                                     the app: between the nearest overlapping parallel walls, else stored ± 5000 mm;
                                     100 mm steps. Not while a task is open; hidden rooms refused. The app has no
                                     separate door edit: a door only moves with its wall
+    POST /api/mapedit/floor_plan/reset {"map_id"}: every moved wall and door back to its stored coords (the app's
+                                    reset button); 409 when nothing is moved
     POST /api/mapedit/router        {"map_id", "x", "y"}           wrp                       [T device.py:6451-6460]
     POST /api/mapedit/map/rename    {"map_id", "name"}             nrism                     [T device.py:6554-6567]
     POST /api/mapedit/map/rotate    {"map_id"?, "rotation"}        smra, 0/90/180/270        [T device.py:6569-6587]
@@ -545,6 +547,25 @@ def _span(s, vertical):
     return s["x0" if vertical else "y0"], min(s[a], s[b]), max(s[a], s[b])
 
 
+def reset_walls(model):
+    """The wall editor's reset: every moved wall and door back to where the robot drew it, as [stored 4, stored 4]
+    (the app clears its edited coordinates and its save sends the changed items; walls FACTS.md, re-album Q3).
+    Hidden rooms are left alone, as in a move. (payload, inverse); the inverse carries the coords before."""
+    plan, hidden = model["floor_plan"], set(model["hidden"] or ())
+    _need(plan is not None, "this map has no readable floor plan (walls_info)", 409)
+
+    def at(s):
+        return [s["x0"], s["y0"], s["x1"], s["y1"]]
+    rooms = [(x["id"], [w for w in x["walls"] if at(w) != w["orig"]]) for x in plan["rooms"] if x["id"] not in hidden]
+    doors = [d for d in plan["doors"] if at(d) != d["orig"]]
+    _need(any(ws for _, ws in rooms) or doors, "no wall or door is moved", 409)
+
+    def info(coords):
+        return {"wallInfoV3": [{"i": i, "w": [w["orig"] + coords(w) for w in ws]} for i, ws in rooms if ws],
+                "doorInfoV3": [d["orig"] + coords(d) for d in doors]}
+    return info(lambda s: s["orig"]), info(at)
+
+
 def move_wall(model, room, wall, position):
     """WallEditPage's wall move (walls FACTS.md): (payload, inverse). Both list [stored 4, coords 4] items of the
     changed walls and doors only; the inverse carries the coords before the edit."""
@@ -666,6 +687,7 @@ class MapEdit:
             ("GET", r + "multi_floor"): (_route(self._multi_floor_state), "ha"),
             ("POST", r + "furniture"): (_route(self._furniture), "ha"),
             ("POST", r + "floor_plan/wall"): (_route(self._move_wall), "ha"),
+            ("POST", r + "floor_plan/reset"): (_route(self._reset_walls), "ha"),
             ("POST", r + "router"): (_route(self._router), "ha"),
             ("POST", r + "map/rename"): (_route(self._map_rename), "ha"),
             ("POST", r + "map/rotate"): (_route(self._map_rotate), "ha"),
@@ -843,10 +865,8 @@ class MapEdit:
         def build(model):
             current = model["carpet_cleanset"]
             live = self._live_frame() if current is None else None
-            tail = mapimg.tail_json(live) if live is not None else None
-            # a live frame names its saved map in tail `curid`; its header id is a session counter (observed 06/12)
-            if isinstance(tail, dict) and tail.get("curid") == body["map_id"]:
-                current = mapdata.decode(tail)["carpet_cleanset"]  # Tasshack copies it from the live map [T map.py:1695-1699]
+            if live is not None:
+                current = mapdata.live_carpet_cleanset(live, body["map_id"])
             return set_carpet_cleanset(current, body["carpets"])
         return await self._tail_edit(ctx, body, ("carpets",), build, "carpet_cleanset")
 
@@ -857,6 +877,11 @@ class MapEdit:
         return await self._tail_edit(ctx, body, tuple(k for k in keys if k in body),
                                      lambda m: set_furniture(m, body.get("add", []), body.get("move", []),
                                                              body.get("remove", []), body.get("read")), "furniture")
+
+    async def _reset_walls(self, ctx, body):
+        _keys(body, ("map_id",))
+        _need(not entities.task_open(ctx.cache), "not while a task is open", 409)
+        return await self._tail_edit(ctx, body, (), reset_walls, "reset_walls")
 
     async def _move_wall(self, ctx, body):
         _keys(body, ("map_id", "room", "wall", "position"))

@@ -4,7 +4,7 @@ geometry the page draws (GET /api/map, GET /api/map/image).
 The page is plain HTML, CSS and vanilla JS with relative URLs only (ingress prefixes the path), served at the ingress
 root depth like the setup page: "/map", "/map.css", "/map.js". Loading it only reads; every change is a button press.
 It calls the routes of mapedit.MapEdit (class R incl. thresholds, curtains, low_lying, carpets, carpets/cleanset,
-furniture, floor_plan/wall and GET multi_floor; vault; class X incl. x/multi_floor, which takes no typed name),
+furniture, floor_plan/wall, floor_plan/reset and GET multi_floor; vault; class X incl. x/multi_floor, which takes no typed name),
 rooms.Rooms (never order/clear's route), shortcuts.Shortcuts (delete with the typed name; no run route: running stays the
 start_shortcut send_command), cruise.Cruise, settings.Settings' DND routes (never time_zone), the two GET routes
 below, and one route slice W adds. The robot-reading lists (shortcuts, cruise, DND) are read at page load and after
@@ -168,8 +168,8 @@ class MapPage:
     def _cleanset(model, entry, live):
         """The saved map's carpetcleanset, else the live frame's of the same map (as mapedit's route reads it)."""
         cs = model["carpet_cleanset"]
-        if cs is None and live is not None and live.map_id == entry["map_id"]:  # [T map.py:1695-1699]
-            cs = mapdata.decode(mapimg.tail_json(live))["carpet_cleanset"]
+        if cs is None and live is not None:
+            cs = mapdata.live_carpet_cleanset(live, entry["map_id"])
         return cs if isinstance(cs, list) else None
 
     async def _image(self, ctx, req, body):

@@ -234,6 +234,18 @@ def _num(v):
     return type(v) in (int, float)
 
 
+def live_carpet_cleanset(frame, map_id):
+    """`carpetcleanset` of a live frame, when the frame belongs to saved map `map_id`; else None. A live frame names
+    its saved map in tail `curid` (an int in task frames, a digit string in docked ones; observed 06/12); its
+    header id is a session counter. Tasshack copies the list from the live map [T map.py:1695-1699]."""
+    try:
+        tail = json.loads(frame.tail.decode("utf-8").strip(" \t\r\n\x00"))
+        same = isinstance(tail, dict) and type(map_id) is int and int(str(tail.get("curid"))) == map_id
+    except (AttributeError, ValueError, UnicodeDecodeError):
+        return None
+    return decode(tail)["carpet_cleanset"] if same else None
+
+
 def _id(k):
     """Room id from a str or int key, or None."""
     try:
