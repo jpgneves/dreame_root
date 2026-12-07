@@ -299,6 +299,16 @@ Tease-pet sounds live-tested 06/12 (code 0 for all five, 4.22 unchanged). Fill l
 | `video_fill_light_auto` | switch (config) | 10001.9 = `"101"`; off writes `"40"` | 10001.9 has been read | a real-time viewer is open |
 | `tease_pet_meow`, `tease_pet_woof`, `tease_pet_footsteps`, `tease_pet_purring`, `tease_pet_tick_tock` | button | 7/2 piid 4 = 684..688 (4.22 bit 16 set first when off) | 4.22 reads as an int | 4.22 reads as an int; one sound per 5 s |
 
+### 5.10 Photo export (`photo_export.py`; `all` set, only with the option `photo_export` on)
+Built in (discovery.py), not through the provider seam: the seam has no `image` or `event` component, and an event must not be retained. Not tested against a real Home Assistant yet.
+
+| Suffix | Component | Topic | Payload |
+|---|---|---|---|
+| `last_photo` | image (name: Last photo, `content_type: image/jpeg`) | `image_topic` `<base>/image/last_photo/image`, attributes `<base>/image/last_photo/attributes` | the newest exported JPEG, retained (so HA shows it after a restart), sent when it changes; at most 1 MB (`IMAGE_MAX`). Attributes: the sidecar |
+| `photo` | event (name: Photo, `event_types` `pet`, `obstacle`) | `state_topic` `<base>/event/photo/event` | one non-retained JSON per exported photo: `event_type` plus the sidecar fields (`type`, `type_name`, `room_id`, `room_name`, `x`, `y`, `possibility`, `object_id`, `robot_path`, `exported_at`, `time_source`, `file`). Queued (30 at most) while HA's broker is away |
+
+Trigger (`photo_export.finished_on_dock`): `state` (§5.2) is `charging`, `charging_completed` or `drying`, `on_dock`, no `task_open`, not `washing` or `washing_paused`, and the robot online, held for 60 s. 2.1, 3.2 and 4.7 must be cached, and they and 2.2, 4.1, 4.17, 4.25 (when cached) updated after the last robot connect (`robot.connected_at`): a cache from before a reconnect never counts; a pass runs once after start and again after any other state was seen.
+
 ## 6. The map
 
 ### 6.1 What the robot sends
@@ -447,7 +457,7 @@ History: recorder history and long-term statistics follow the entity id, so they
 | Saved-map file `/9`, live 6.1 frames | stay: now read by `mapimg.py` |
 | HTTPS API on 13267 (login, device, OTC, `sendCommand` relay, props, history, key-value store, download URL, `/files/`, device file) | kept unchanged for the rollback window. Then one new option `integration_api` (bool, default true) turns the listener off; set it to false once rollback is no longer wanted |
 | `/status/` copy to the integration topic, map-id rewrite, synthetic I-frame, path collection (`forward.py`) | same switch; harmless with no subscriber |
-| Obstacle photo flow (action 4/6 on `getDeiviceFile`) | never triggered without the integration. The ledger and guard rules stay |
+| Obstacle photo flow (action 4/6 on `getDeiviceFile`) | never triggered without the integration, except by the gallery page and by `photo_export` (§5.10). The ledger and guard rules stay |
 | Integration patches (HA-INTEGRATION §9) | no longer needed |
 
 Nothing is deleted from the code in this work.

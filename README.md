@@ -8,7 +8,7 @@ This project is not affiliated with MOVA or Dreame. Use it at your own risk.
 
 ## Status
 
-Version 0.3.6. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
+Version 0.3.7. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
 
 Checked on the real robot through the add-on's own entities (versions 0.1.9 and 0.2.0), with its internet access blocked:
 
@@ -87,7 +87,19 @@ Added in 0.3.5: mop again falls back to the map the robot sent last.
 
 Added in 0.3.6: the assistant asks the speech engine for a language only when the request names one, and two read-only album calls on the debug route (the storage figure and the list request).
 
-Not built: the device album (photos the robot takes on cruises and of pets). It cannot work locally on stock firmware: the robot sends the file list and each file by HTTPS to a vendor hostname and checks that server's certificate against the public certificate authorities (read in the firmware). On the test robot the storage figure read 0 bytes used, and the robot accepted the list request; nothing can be received locally. Only the storage figure and a delete by name go over the local connection. The automation page is not built either: the vendor app opens it only from a debug page, or for accounts on a vendor list, so it is not a feature of this robot. The vendor app's pet monitoring cruise is the cruise schedule feature above; the robot has no separate setting for it.
+Added in 0.3.7: photo export (below). New obstacle and pet photos from each clean are saved to a folder under `/media`, with a "Last photo" image entity and a "Photo" event entity.
+
+Not built yet: the device album (photos the robot takes on cruises, and pet GIFs). The vendor app's route can't work locally on stock firmware: the robot sends the file list and each file by HTTPS to a vendor hostname and checks that server's certificate against the public certificate authorities (read in the firmware). A local route looks possible, from reading the firmware only: the album sits in `/data/fileManage/` with a plain index, and the local photo upload can fetch any file, keeping the robot's copy when a password is given. This needs a guard change and has not been tried on the robot. On the test robot the album is empty (0 bytes used). The automation page is not built either: the vendor app opens it only from a debug page, or for accounts on a vendor list, so it is not a feature of this robot. The vendor app's pet monitoring cruise is the cruise schedule feature above; the robot has no separate setting for it.
+
+## Photo export (option `photo_export`, not tested on the robot yet)
+
+With `photo_export` on, the add-on saves every new photo the robot took during a clean (obstacles, and pets when the robot's pet picture setting is on) to a folder, and shows it in Home Assistant. It runs once after the add-on starts (as soon as it has a live map: a docked robot may not send one until its next clean) and once after each task, when the robot is back on the dock and has stayed there a minute; never while it cleans, returns, washes its mops or is remote controlled. It takes up to 30 photos per run, one at a time.
+
+- Files: `<photo_export_dir>/<YYYY-MM-DD>/<HHMMSS>_<type>_<n>.jpg` (default folder `/media/mova/photos`), each with a `.json` beside it: obstacle type id and name (`pet` for a pet), room, position, confidence, the robot's path and the export time. The time in the name is the export time: the map gives no capture time per photo. Nothing is overwritten and nothing is exported twice.
+- Home Assistant: an image entity "Last photo" with the newest photo, and an event entity "Photo" that fires `pet` or `obstacle` with the same fields as attributes, so an automation can notify you of a pet photo. Both need `discovery_set: all`. The folder also shows under Media > My media.
+- The robot uploads each photo only once ever (RULES R3). A photo that was asked for before and never arrived is skipped. If a request brings no photo, the run stops, `/api/state` shows it as `photo_export.last_upload_failed`, and no new photo is asked for during 6 hours (unless that photo arrives late); photos already on disk are still exported. With `obstacle_photos` off, only photos the add-on already has are exported, and the robot is asked for none.
+
+To keep the photos on a NAS: in Home Assistant, Settings > System > Storage > Add network storage, usage "Media", for example with the name `nas`. Then set `photo_export_dir` to `/media/nas/mova` (any folder under `/media/<share name>/`). The add-on creates folders below the first one under `/media` but never that first one (`nas` here, `mova` in the default): if the share is not mounted, nothing is written to the local disk. With the default folder, create `/media/mova` once (for example with the Samba or File editor add-on). If the folder cannot be written, the add-on logs it once, shows it as `photo_export.error` in `/api/state`, and exports nothing until it can.
 
 ## What you need
 

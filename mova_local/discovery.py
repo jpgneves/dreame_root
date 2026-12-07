@@ -63,6 +63,8 @@ NO_SEGMENTS = {"completed_segments": None, "current_segment": None}
 IMAGE_MAX = 1_000_000  # ENTITIES §6.6: bytes; a bigger image is not published (mqtt_codec.MAX_PACKET is 2 MiB)
 # provider.py: what a provider entity may be, and which config keys the seam writes itself
 PROVIDER_COMPONENTS = ("sensor", "binary_sensor", "switch", "select", "number", "text", "button", "camera")
+PHOTO_EVENT = "{base}/event/photo/event"  # photo_export.py: one non-retained message per exported photo
+PHOTO_EVENTS = ("pet", "obstacle")
 SUFFIX = re.compile(r"(?!shadow_)[a-z0-9_]{1,64}")
 SEAM_KEYS = {"unique_id", "default_entity_id", "object_id", "device", "platform", "~"}
 
@@ -106,8 +108,10 @@ def _seam_key(key):
 
 
 class Discovery:
-    def __init__(self, cfg, broker, robot, store, extras, voices=None, forward=None, ctx=None):
-        """ctx: the provider Context (provider.py), shared with web; without one, no providers (0.1.9)."""
+    def __init__(self, cfg, broker, robot, store, extras, voices=None, forward=None, ctx=None, photos=None):
+        """ctx: the provider Context (provider.py), shared with web; without one, no providers (0.1.9).
+        photos: the photo_export.PhotoExport when `photo_export` is on: its image and event entities."""
+        self.photos = photos
         self.cfg, self.broker, self.robot, self.store, self.extras, self.voices = cfg, broker, robot, store, extras, voices
         self.forward = forward  # saved map (upload /9) and newest live frame (ENTITIES §6)
         self._map = (None, None)  # (saved-map Frame, SavedMap or None built from it)
@@ -205,7 +209,7 @@ class Discovery:
 
     def _built_in_suffixes(self):
         return {*ent.SENSORS, *ent.BUTTONS, *ent.SELECTS, "vacuum", "auto_mount_mop", "problem", "map",
-                "antiscalant", "reset_antiscalant", "voice_pack", *BUTTONS, *SENSORS}
+                "antiscalant", "reset_antiscalant", "voice_pack", "last_photo", "photo", *BUTTONS, *SENSORS}
 
     def _provider_name(self, p):
         return str(getattr(p, "name", type(p).__name__))[:32]
@@ -326,6 +330,12 @@ class Discovery:
             "payload_on": "on", "payload_off": "off", "json_attributes_topic": f"{base}/binary_sensor/problem/attributes"})
         add("camera", "map", {"name": "Current Map", "topic": f"{base}/camera/map/image",
                               "json_attributes_topic": f"{base}/camera/map/attributes"}, True)  # §6.6
+        if self.photos is not None:  # photo_export.py
+            add("image", "last_photo", {"name": "Last photo", "image_topic": f"{base}/image/last_photo/image",
+                                        "content_type": "image/jpeg", "icon": "mdi:image-search",
+                                        "json_attributes_topic": f"{base}/image/last_photo/attributes"})
+            add("event", "photo", {"name": "Photo", "state_topic": PHOTO_EVENT.format(base=base),
+                                   "event_types": list(PHOTO_EVENTS), "icon": "mdi:camera-iris"})
         return out
 
     @contextlib.contextmanager
@@ -369,6 +379,11 @@ class Discovery:
                     out[f"{base}/select/{suffix}/state"] = key.encode()
                     out[f"{base}/select/{suffix}/attributes"] = _json({"value": value})
                 out[f"{base}/avail/{suffix}"] = b"online" if ent.select_available(c, suffix) else b"offline"
+        if self.photos is not None and self.photos.last is not None:
+            jpeg, sidecar = self.photos.last
+            if len(jpeg) <= IMAGE_MAX:  # retained, so HA shows it again after a restart
+                out[f"{base}/image/last_photo/image"] = jpeg
+                out[f"{base}/image/last_photo/attributes"] = _json(sidecar)
         with self._part("auto_mount_mop"):
             state, attributes = ent.switch(c)
             if state is not None:
@@ -584,6 +599,11 @@ class Discovery:
                         conn.publish(topic, payload)
                         sent[topic] = payload
                         last_out = loop.time()
+                while self._mode is not None and self.photos is not None and self.photos.events:
+                    # not retained: HA's MQTT event ignores retained messages, and a reconnect must not fire again
+                    conn.send(m.build_publish(PHOTO_EVENT.format(base=base), _json(self.photos.events.popleft()), 0,
+                                              None, retain=False))
+                    last_out = loop.time()
                 if loop.time() - last_out > KEEPALIVE / 2:
                     conn.send(m.build_pingreq())
                     last_out = loop.time()

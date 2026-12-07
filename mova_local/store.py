@@ -122,6 +122,11 @@ class Store:
         with _LEDGER_LOCK:
             return _append_line(self.root / LEDGER, path.encode(), accept=lambda raw: key not in _ledger_keys(raw))
 
+    def ledger_has(self, path) -> bool:
+        """True when the path was ever requested (R3), with or without its leading slash. Read only."""
+        file = self.root / LEDGER
+        return isinstance(path, str) and file.exists() and _ledger_key(path) in _ledger_keys(file.read_bytes())
+
     def ledger_import(self, file) -> int:
         """Merge another setup's ledger into ours (R3). Raises on a missing or malformed file. Returns lines added."""
         raw = Path(file).read_bytes()

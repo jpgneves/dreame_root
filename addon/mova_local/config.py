@@ -1,6 +1,7 @@
 """Add-on options (RULES §2, without upload_https_port / upload_scheme) as a frozen dataclass."""
 import dataclasses
 import json
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -53,6 +54,8 @@ class Config:
     select_saved_map_before_room_clean: bool = _opt("bool", False)
     map_layout: str = _opt("str?", "")  # ENTITIES §6.3: A, B or C; empty = picked from the saved map's tail
     obstacle_photos: bool = _opt("bool", True)
+    photo_export: bool = _opt("bool", False)  # photo_export.py: new photos to a folder and to HA entities
+    photo_export_dir: str = _opt("str", "/media/mova/photos")
     map_destructive: bool = _opt("bool", False)  # PHASE2 §B4: class X map edits; off until the restore test (Q1)
     # camera
     camera_pin: str = _opt("str?", "", secret=True)
@@ -111,6 +114,10 @@ def load(path="/data/options.json") -> Config:
         errors.append("hub_passthrough: must be empty or host:port")
     if values.get("map_layout") not in (None, "", "A", "B", "C"):
         errors.append("map_layout: must be empty, A, B or C")
+    export_dir = values.get("photo_export_dir")
+    if export_dir is not None and (".." in export_dir.split("/") or not (
+            os.path.normpath(export_dir) == "/media" or os.path.normpath(export_dir).startswith("/media/"))):
+        errors.append("photo_export_dir: must be /media or a folder under it, without ..")
     if errors:
         raise ConfigError("; ".join(errors))
     return Config(**values)

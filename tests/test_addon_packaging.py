@@ -112,8 +112,9 @@ def _top_level(text):
                                          if ln.strip() and not ln.startswith((" ", "#")))}
 
 
-def test_map_is_read_only():
-    assert _list_items(CONFIG_YAML.read_text(), "map") == ['"ssl:ro"', '"share:ro"']  # EXTRAS §5.1
+def test_map_is_read_only_but_media():
+    # EXTRAS §5.1; /media is written by photo_export only
+    assert _list_items(CONFIG_YAML.read_text(), "map") == ['"ssl:ro"', '"share:ro"', '"media:rw"']
 
 
 def test_home_assistant_api_for_say():

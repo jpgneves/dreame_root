@@ -153,6 +153,8 @@ Option names are proposals. Defaults are the values that work for this robot.
 | `select_saved_map_before_room_clean` | bool | `false` | PROTOCOL.md §9 |
 | `map_layout` | str? | `""` | saved-map pixel layout `A`, `B` or `C` (ENTITIES.md §6.3); empty = picked from the map's tail |
 | `obstacle_photos` | bool | `true` | answer `getDeiviceFile` via one 4/6 per photo (HA-INTEGRATION.md §7) |
+| `photo_export` | bool | `false` | after each task (robot finished and on the dock for 60 s) and once after start, copy the live map's new obstacle and pet photos to `photo_export_dir` with a JSON sidecar; HA image "Last photo" and event "Photo" (ENTITIES §5.10). Photos come through the gallery's `photos.Photos` (R2, R3 unchanged); a ledgered path not on disk is skipped without a call; with `obstacle_photos` off only cached photos are exported. At most 30 fresh requests per pass, 1 s apart; a fresh request that brings no JPEG ends the pass and holds fresh requests for 6 h unless that photo arrives late |
+| `photo_export_dir` | str | `/media/mova/photos` | `/media` or a folder under it (no `..`), for `photo_export`; the add-on maps `/media` read-write and never creates the first folder under `/media` (a share's mount point). A network share added in HA with usage "Media" appears under `/media/<share name>` |
 | `map_destructive` | bool | `false` | class X map edits (merge, split, delete, temporary map, restore, mapping) on the ingress page. Q1 passed live 06/12 (restore of a vault archive brought a renamed room back, map image byte-identical); merge and split passed live 06/12 (then a restore to the pre-test archive); delete, temporary map and mapping are not tested live. Per-room settings (cleanset) and the cleaning order were found cleared after the run that included them, and were written back by hand. Each one takes a vault backup first |
 
 ### Camera
@@ -187,6 +189,7 @@ The `tx_*` triple, `advertise_host`, `device_ip`, `camera_pin`, `dns` and the TL
 | `events.jsonl` | event store |
 | `kv.json` | key-value store |
 | `ai_image_requests.txt` | 4/6 ledger (R3) |
+| `photo_export.json` | robot paths of the photos `photo_export` already copied (newest 5000), so none is exported twice |
 | `map_path.txt` | collected path |
 | `device_id` | if learned, not configured |
 | `live/` | HLS segments, throwaway |

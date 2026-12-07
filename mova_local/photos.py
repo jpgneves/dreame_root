@@ -43,13 +43,13 @@ class Photos:
             log.info("photo name not accepted: %.80r", filename)
             return None
         filename = filename.removeprefix("/")
-        start = self._mono()
         cache = self.store.resolve_upload(f"data/record/ai_image/{m[1]}.jpg")
         arrival = self.store.resolve_upload(f"camera/aiimg_{m[1]}.jpg")  # /upload/camera/... (PROTOCOL §6)
         data = self._take(cache, arrival)
         if data is not None or not self.request:  # inferred: obstacle_photos off still serves what is on disk
             return data
         async with self._lock:
+            start = self._mono()  # the full wait starts once this request holds the lock, not while it queues
             data = self._take(cache, arrival)
             if data is not None:
                 return data

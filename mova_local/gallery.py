@@ -175,6 +175,12 @@ class Gallery:
             ("GET", "/api/gallery/history_map"): (self._history_map, "ha"),
         }
 
+    def photos(self, ctx):
+        """The one photos.Photos of the add-on's map side (this page and photo_export.py share its lock)."""
+        if self._photos is None:
+            self._photos = Photos(_Robot(ctx), self.store, self.request_photos)
+        return self._photos
+
     def configs(self, ctx):
         return ()  # shortcut: no camera entities (states() may not read files); add them if HA cards need them
 
@@ -265,9 +271,7 @@ class Gallery:
         file = _photo_file(o) if o is not None else None
         if file is None:
             return _na("no photo")
-        if self._photos is None:
-            self._photos = Photos(_Robot(ctx), self.store, self.request_photos)
-        data = await self._photos.get(file)
+        data = await self.photos(ctx).get(file)
         if data is None:
             return _na("no photo")
         if not data.startswith(b"\xff\xd8\xff"):

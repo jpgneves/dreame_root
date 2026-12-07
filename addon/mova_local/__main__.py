@@ -34,7 +34,7 @@ import time
 from types import SimpleNamespace
 
 from . import cloud_api, config, dnsd, extras, hass_ws, httpd, hub, mapdata, mapvault, preflight, provider, say
-from . import cruise, gallery, mapedit, onboard, rooms, settings, shortcuts, station, tasks, teasepet
+from . import cruise, gallery, mapedit, onboard, photo_export, rooms, settings, shortcuts, station, tasks, teasepet
 from . import mqtt_codec as m
 from . import uploads, voices, web
 from .ui import map as map_page
@@ -438,7 +438,7 @@ async def start(cfg, root, host=None):
     where = binds(cfg, host)
     app = SimpleNamespace(cfg=cfg, store=store, setup_mode=setup_mode, hub=None, dns=None, dns_error=None,
                           api_server=None, uploads=None, uploads_handler=None, discovery=None, robot_peer=None,
-                          held=set(), tasks=set())
+                          held=set(), tasks=set(), photo_export=None)
     app.ports = port_list(cfg, setup_mode)
     app.port_results = await preflight.check_ports(app.ports)  # O1: before our own listeners hold them
 
@@ -460,7 +460,7 @@ async def start(cfg, root, host=None):
         tasks.Tasks(),
         station.Station(robot),  # before settings: on a shared suffix the first provider wins (provider.py)
         settings.Settings(),
-        gallery.Gallery(store, forward.saved_map_file, cfg.obstacle_photos),
+        app_gallery := gallery.Gallery(store, forward.saved_map_file, cfg.obstacle_photos),
         rooms.Rooms(store, sel, functools.partial(rooms.selected_model, forward.saved_map_file)),  # nsm: map id, /9
         edit,
         onboard.Onboard(store, options, camera=camera),  # the camera PIN routes (PLAN3 slice D)
@@ -534,8 +534,18 @@ async def start(cfg, root, host=None):
     app.extras.live = lambda: getattr(getattr(app, "forward", None), "live", None)  # mop again, robot docked
     app.say = say.Say(camera)
 
+    if cfg.photo_export and not setup_mode:
+        app.photo_export = photo_export.PhotoExport(
+            store, app_gallery, cfg.photo_export_dir, online=lambda: broker.robot_online, saved=forward.saved_map,
+            connected_at=lambda: robot.connected_at,
+            request_map=functools.partial(request_frame, app, ("photo_export",)))
+        task = asyncio.get_running_loop().create_task(app.photo_export.run(ctx))
+        app.tasks.add(task)
+        task.add_done_callback(app.tasks.discard)
+
     def state():
         return {**robot.state(), "setup_mode": setup_mode,
+                "photo_export": app.photo_export.status() if app.photo_export is not None else None,
                 "hub": app.hub.status.as_dict() if app.hub is not None else None,
                 "dns": None if cfg.dns != "on" else {"running": app.dns is not None, "error": app.dns_error,
                                                      "seen": app.dns.seen() if app.dns is not None else []}}
@@ -546,7 +556,8 @@ async def start(cfg, root, host=None):
                               camera, app.extras, app.say, forward.saved_map_file, ctx=ctx, device_ip=cfg.device_ip)
     app.held.add((cfg.web_port, "tcp"))
     if cfg.mqtt_host and not setup_mode:  # RULES §2: empty = no discovery entities
-        app.discovery = Discovery(cfg, broker, robot, store, app.extras, voices.Voices(robot, cfg), forward, ctx=ctx)
+        app.discovery = Discovery(cfg, broker, robot, store, app.extras, voices.Voices(robot, cfg), forward, ctx=ctx,
+                                  photos=app.photo_export)
         app.extras.rooms = app.discovery._room_ids  # F9: room schedules need the map's room ids
         app.discovery.start()
     return app

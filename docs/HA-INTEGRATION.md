@@ -231,6 +231,8 @@ Robot result codes for 4/6 (results, not HTTP statuses) [unverified]:
 
 The robot deletes its copy after a successful upload (RULES.md).
 
+Without the integration the same flow (`photos.Photos`) serves the add-on's gallery page and the `photo_export` option (ENTITIES.md §5.10): after each task, with the robot back on the dock, it asks for each new photo of the live map one at a time and copies it to `photo_export_dir`. A path already in the ledger and not on disk is skipped there without a call, and a pass stops at the first photo that does not arrive.
+
 Integration side: stock Tasshack treats the bytes as AES-CBC ciphertext. The key comes from its own RSA exchange with the robot (action 14/1 piid 5) and the IV from its resources [Tasshack: map.py:1179-1224, 1244-1259]. Our 2-line patch returns the bytes as-is when they start with `FF D8 FF` (a JPEG) [observed]. An option that needs no patch: the add-on encrypts the JPEG the way the integration expects. That needs the robot's key, from the add-on's own 14/1 exchange (open question).
 
 ## 8. Key-value store (`prop.s_*`)

@@ -1,6 +1,6 @@
 # Kept flat (one "key: value" per line, values quoted) so tests/test_addon_packaging.py can read it without a YAML library.
 name: "MOVA Local"
-version: "0.3.6"
+version: "0.3.7"
 slug: "mova_local"
 description: "Local stand-in for the MOVA cloud: robot MQTT broker, uploads, real-time video hub and a setup page"
 arch:
@@ -28,6 +28,8 @@ map:
   - "ssl:ro"
   # voice packs and their catalogue: /share/mova-voices (EXTRAS §5.1)
   - "share:ro"
+  # photo_export writes the robot's photos under /media (Home Assistant's media folder or a network share there)
+  - "media:rw"
 options:
   advertise_host: ""
   tls_cert_file: ""
@@ -55,6 +57,8 @@ options:
   select_saved_map_before_room_clean: false
   map_layout: ""
   obstacle_photos: true
+  photo_export: false
+  photo_export_dir: "/media/mova/photos"
   map_destructive: false
   camera_pin: ""
   camera_pin_change: false
@@ -95,6 +99,8 @@ schema:
   select_saved_map_before_room_clean: "bool"
   map_layout: "str?"
   obstacle_photos: "bool"
+  photo_export: "bool"
+  photo_export_dir: "str"
   map_destructive: "bool"
   camera_pin: "password?"
   camera_pin_change: "bool"

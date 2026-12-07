@@ -97,6 +97,7 @@ class Robot:
         self.firmware = None
         self.otc = {}  # last _otc.info params from the robot (HA-INTEGRATION §3.4)
         self.last_seen = None
+        self.connected_at = None  # epoch s of the last robot connect or takeover: the cache may predate it
         self.cache = {}  # (siid, piid) -> (value, update time in ms)
         self._pending = {}  # call id -> future
         self._seen_kinds = set()
@@ -212,6 +213,7 @@ class Robot:
             task.cancel()
         self._wake = None
         if online:
+            self.connected_at = self._clock()
             self._wake = asyncio.Event()
             self._spawn(self._poll(self._poll_delay, self._wake))
 
