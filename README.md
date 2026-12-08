@@ -10,7 +10,7 @@ Stock firmware, no root, no vendor account in the loop.
 [![Add-on version](https://img.shields.io/badge/dynamic/yaml?url=https%3A%2F%2Fraw.githubusercontent.com%2FJustAnotherPU%2Fmova-local-ha%2Fmain%2Faddon%2Fconfig.yaml&query=%24.version&label=add-on&color=41BDF5)](CHANGELOG.md)
 [![Home Assistant add-on](https://img.shields.io/badge/Home%20Assistant-add--on-41BDF5?logo=homeassistant&logoColor=white)](#install)
 [![Python 3.12, standard library only](https://img.shields.io/badge/python-3.12%2B%20%C2%B7%20stdlib%20only-3776AB?logo=python&logoColor=white)](#development)
-[![MIT licence](https://img.shields.io/github/license/JustAnotherPU/mova-local-ha?color=green)](LICENSE)
+[![MIT licence](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [Install](#install) · [How it works](#how-it-works) · [Features](#features) · [FAQ](#faq) · [Docs](#documentation) · [Write-up](https://everythingpatched.com/posts/mova-local/)
 
