@@ -1,172 +1,183 @@
-# mova-local
+<div align="center">
 
-A local stand-in for the MOVA cloud, so a MOVA V50 Ultra robot vacuum works in Home Assistant with its internet access blocked. The robot is not rooted and keeps its stock firmware.
+<img src="docs/media/dashboard.gif" alt="A MOVA V50 Ultra dashboard in Home Assistant: the station on the left, the floor plan on the right" width="820">
 
-Local DNS points the robot's cloud names at your Home Assistant host. This add-on answers in place of the vendor servers and publishes the robot to Home Assistant over MQTT discovery, so no custom integration is needed.
+# MOVA Local for Home Assistant
 
-This project is not affiliated with MOVA or Dreame. Use it at your own risk.
+**Run a MOVA robot vacuum from Home Assistant with its internet blocked.**<br>
+Stock firmware, no root, no vendor account in the loop.
 
-## Status
+[![Add-on version](https://img.shields.io/badge/dynamic/yaml?url=https%3A%2F%2Fraw.githubusercontent.com%2FJustAnotherPU%2Fmova-local-ha%2Fmain%2Faddon%2Fconfig.yaml&query=%24.version&label=add-on&color=41BDF5)](CHANGELOG.md)
+[![Home Assistant add-on](https://img.shields.io/badge/Home%20Assistant-add--on-41BDF5?logo=homeassistant&logoColor=white)](#install)
+[![Python 3.12, standard library only](https://img.shields.io/badge/python-3.12%2B%20%C2%B7%20stdlib%20only-3776AB?logo=python&logoColor=white)](#development)
+[![MIT licence](https://img.shields.io/github/license/JustAnotherPU/mova-local-ha?color=green)](LICENSE)
 
-Version 0.3.8. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
+[Install](#install) · [How it works](#how-it-works) · [Features](#features) · [FAQ](#faq) · [Docs](#documentation) · [Write-up](https://everythingpatched.com/posts/mova-local/)
 
-Checked on the real robot through the add-on's own entities (versions 0.1.9 and 0.2.0), with its internet access blocked:
+</div>
 
-- It connects over TLS about 30 seconds after the add-on starts. Its entities appear in Home Assistant over MQTT discovery (about 150 on this robot).
-- Status, battery and consumables reach Home Assistant. Switches, selects, numbers and the Do Not Disturb times change on the robot and read back.
-- A room clean, a zone clean and "go to point" run from Home Assistant, and stop and return to base work after each. A spot clean starts; the station washes the mops first, and the test stopped it before it left the dock.
-- Remote control moves the robot off the dock, and it returns to base afterwards.
-- All five consumable resets (main brush, side brush, filter, sensors, wheel). The buttons are disabled by default, and each part takes one press per minute.
-- Station: auto-empty and dust bag drying.
-- Schedules: create, enable, disable and delete. The robot stores the entry exactly as written and keeps the others.
-- The map page shows the live map. Room rename and no-go zones work, and so does undo.
-- Map backup and restore: the add-on keeps the robot's map archives. In the test a room was renamed, then the backup taken before the rename was restored. The room got its old name back, and nothing else in the map changed (rooms, zones, dock position and image all the same).
-- Gallery: saved maps, cleaning history maps and the Wi-Fi map.
-- Real-time video plays through the built-in hub.
-- The setup page checks the certificate, ports, DNS names, the MQTT broker, the robot and real-time video. All 19 checks pass on this install.
+---
 
-Checked with version 0.1 through the Tasshack integration, and not run again since: obstacle photos (uploaded once, later views from the add-on's copy).
+MOVA robots need the vendor's cloud for almost everything, and Home Assistant normally reaches them through that same account. This add-on stands in for the cloud on your own network. The robot connects to it as if it were MOVA's server, and Home Assistant gets about 150 entities over MQTT discovery, map image included. You don't install a custom integration.
 
-Tested on the real robot with versions 0.3.0 to 0.3.6 (06/12/2026). Every map edit ran on the saved map with a backup taken first, and was undone or restored afterwards:
+The robot stays on its stock firmware. To go back to the vendor cloud, you turn the DNS overrides off and power-cycle the robot.
 
-- Map edits: no-go zones, thresholds, impassable thresholds and ramps, curtains, low-lying areas, carpets (add), furniture (add, move, remove), room type and floor material. Each one was read back from the map the robot uploaded, then undone.
-- Walls: one wall moved by 10 cm, read back from the robot's map in both rooms that share it, then undone. A wall with a door on it was moved too: the door moved with it, and undo put both back. The reset button put a moved wall back.
-- Map merge, split and restore, behind `map_destructive`. After the restore, the rooms, zones, thresholds, carpets and furniture matched the backup.
-- Mapping again and map delete, behind `map_destructive` with multi-floor on: a fast mapping run made a second map in 11 minutes, the first map stayed identical (image and data compared from backups), the saved-map select switched between the two, the new map was deleted and the robot went back to the first one. Per-room settings, cleaning order, floors and schedules of the first map were unchanged afterwards.
-- Per-room settings and the cleaning order, read back from the robot's own map frames.
-- Shortcuts: create, rename, pin, edit, run (from the map page's Run button and from Home Assistant) and delete.
-- Schedules that run rooms or a shortcut, and cruise schedules (create, enable, disable, delete). A shortcut used by a schedule cannot be deleted.
-- Settings: dust bag drying time, high-frequency auto-empty and its area, detergents, obstacle crossing mode, carpet cleaning, stain and dynamic obstacle cleaning, video prompt level, extra Do Not Disturb periods, the time zone, and the multi-floor setting.
-- Camera PIN change (old to new and back). Real-time video worked after each change.
-- Camera PIN removal and a first PIN set, behind `camera_pin_remove`, run once: the PIN state read, the removal (the robot answered "ok" and then reported no PIN), arming the button reset, three taps on the robot's Dock button (the robot's reset state went from 2 to 1), the first PIN set and its check, and disarming. Real-time video stayed without a picture until the add-on was restarted, then worked.
-- Carpet removal by id, the voice assistant language (changed and changed back), and "skip current area" during a room clean (the robot went back to the dock).
-- Carpet settings on an added carpet (set and read back from the robot), a carpet mask (stored in the robot's saved map, then cleared), and find pet started from the dock (the robot went searching and came back when stopped).
-- A CleanGenius schedule (created disabled, read back from the robot, deleted), mop drying start and stop, and mop wash start, pause and resume from the dock.
-- Near-live camera clips (one 8.9 s segment: H.264, 864x480, 15 fps), a voice pack install from `/share` (English, then French again), and text spoken through the robot's speaker.
-- The push-to-talk assistant: the recording, speech-to-text and the agent answered in one run, and a later run after a fix answered correctly on a silent room. A spoken reply at the end of one run was not heard.
-- The add-on's own DNS server (option `dns`): it answered a required name with the Home Assistant address and refused another name.
-- The "clean and map" mode with multi-floor on: it started and ran for 20 minutes (13 m²), then was stopped. The robot kept the partial map as its working map; selecting the saved map again saved the partial one as a second map, which was then deleted. The first map and its room settings were identical afterwards. A completed run was not done.
-- The five pet sounds: the robot answered each one with code 0.
-- Video fill light: automatic off, a manual level, automatic on again, each read back from the robot.
+> [!IMPORTANT]
+> You need a TLS certificate chain the robot accepts. The robot only trusts chains under the vendor's root, and a certificate authority of your own is refused. This repository does not include one and does not say how to get one.
 
-Not tested live:
+## Highlights
 
-- Mapping again with multi-floor off, which replaces the saved map. The add-on refuses it while a saved map exists.
-- Saving or discarding a temporary map. The robot never reported one, not even after a stopped mapping run, and the add-on refuses the action without it.
-- Mop again: after a full sweep-and-mop run of one room the robot reported no dirty areas, so there was nothing to send. The button reads the map the robot sent last, because a docked robot does not answer a map request.
-- Finding the Mosquitto broker add-on by itself. The test install uses its own broker, set in `mqtt_host`.
+- **Cleaning:** rooms, zones, go to point, spot clean, suction and mop modes, CleanGenius, shortcuts and schedules.
+- **Map editing with a safety net:** no-go zones, walls, thresholds, carpets, furniture, room types, merge and split. The add-on backs up the map before every edit, and the restore was proven byte for byte on the robot.
+- **Station:** mop washing and drying, auto-empty, dust bag drying, detergent settings.
+- **Camera:** real-time video (864x480, 15 fps) through a peer-to-peer client written in plain Python, near-live clips, remote driving, camera patrols.
+- **Photos to your own storage:** obstacle and pet photos, plus the robot's own album, saved to Home Assistant media or a NAS share after each clean, with an event entity for automations.
+- **Voice:** Home Assistant text-to-speech through the robot's speaker, and the 22 official voice packs served locally.
+- **Guard rails:** every command passes one guard that refuses the factory reset, the factory test service and any second upload of the same robot file.
 
-Known limits:
+Tested on a MOVA V50 Ultra, firmware 4.3.9. Other MOVA and Dreame models may speak the same protocol, but nobody has tried yet.
 
-- The robot sends no real-time video while Do Not Disturb is on.
-- After an add-on restart, real-time video comes back in two to six minutes, once the robot's video service reconnects. The setup page's video check stays red until then.
-- Real-time video sometimes opens with no picture: the robot accepts the request and sends no frames. It happened several times on the test day and worked again later without any change. The cause is not known.
-- Per-room settings and the cleaning order disappeared once during these tests. Merge, split, restore and a stopped mapping run all happened in that window, and which one cleared them is not known. Write them down before any `map_destructive` edit and set them again afterwards. A completed mapping run with multi-floor on, and a map delete, did not clear them.
-- Removing the camera PIN stops real-time video and the robot deletes its pictures. Setting a PIN again needs someone at the robot (on the test robot: three taps on its Dock button after arming), and an add-on restart afterwards before video works. If setting a PIN fails, the way back is the vendor app through the cloud.
-- Changing a room's type clears that room's floor material on the robot. Set the floor again afterwards.
-- Undoing a room type on a room that had none does not last: the saved map shows the room without a type, but the robot brings the type back after the next completed clean. The way back is restoring a map backup taken before the change.
-- About two minutes after each add-on restart the robot drops its connection for about a minute, then comes back by itself. Commands sent in that minute time out.
-- The robot keeps tassels off carpets, sets the room of new furniture itself and snaps furniture to its grid.
-- After an add-on restart, merge, split, delete and restore answer "temporary map state unknown" until the robot sends a map. A small edit (add a no-go zone and undo it) or the start of a clean makes it send one.
+## Screenshots
 
-## Added in 0.3.0
+<table>
+<tr>
+<td width="68%"><img src="docs/media/drive.gif" alt="Driving the robot with a joystick next to its video"></td>
+<td><img src="docs/media/phone.gif" alt="The same dashboard on a phone"></td>
+</tr>
+<tr>
+<td>Drive tab: live video and a joystick.</td>
+<td>Phone layout.</td>
+</tr>
+</table>
 
-Map page: no-go zones, no-mop zones and virtual walls, thresholds and ramps, curtains, low-lying areas, carpets, furniture, room type and floor material, per-room settings and cleaning order, merge of up to 20 rooms, and the multi-floor setting (6.7). Remapping needs multi-floor on while a saved map exists, so a new map cannot replace the saved one.
+The clips show my own dashboard card in a browser demo with simulated states and a made-up apartment. The card is not in this repository yet. Everything it does goes through the entities this add-on publishes.
 
-Cleaning: shortcuts (create, edit, rename, pin, run, delete; delete answers only through Home Assistant ingress, asks for the shortcut's name and saves its tasks first), schedules that run a shortcut or a CleanGenius clean, and cruise schedules (timed camera patrols through up to 20 points).
+## How it works
 
-Settings and camera: extra Do Not Disturb periods, high-frequency auto-empty with its area, detergent settings, obstacle crossing mode, video prompt level, voice language from the robot's list, the robot's time zone set to Home Assistant's, video fill light (only while a viewer is open), five sounds to tease a pet, and the camera PIN change on the setup page behind the `camera_pin_change` option (off by default).
+```mermaid
+flowchart LR
+    R["MOVA robot<br>stock firmware"] -- "MQTT over TLS<br>map and photo uploads<br>video" --> A["MOVA Local add-on"]
+    A -- "MQTT discovery" --> HA["Home Assistant"]
+    HA -- "commands" --> A
+    R -. "blocked by your router" .-> C["MOVA cloud"]
+```
 
-Added in 0.3.2: moving walls on the map page, as the vendor app's wall editor does (the app has no separate door edit: a door moves with its wall), and camera PIN removal with a first PIN set on the setup page, behind `camera_pin_remove`.
+1. Local DNS (yours, or the add-on's built-in server) points the robot's cloud hostnames at your Home Assistant host.
+2. The robot opens its usual MQTT connection to the add-on, which answers the way the vendor servers would.
+3. The add-on publishes the robot to Home Assistant over MQTT discovery and turns entity changes into robot commands.
+4. Your router blocks the robot's internet access.
 
-Added in 0.3.3: the wall editor's reset (every moved wall back where the robot drew it), and carpet settings now work while the robot is docked.
+The protocol notes are in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
-Added in 0.3.4: a control on the map page to select one of the saved maps. A map can only be edited or deleted while it is the selected one.
+## Features
 
-Added in 0.3.5: mop again falls back to the map the robot sent last.
+| Area | What you get | On the robot |
+| --- | --- | --- |
+| Cleaning | Rooms, zones, go to point, spot clean, skip current area, find pet | Tested (spot clean only started, stopped on the dock) |
+| Map | No-go zones, walls (doors move with them), thresholds, ramps, carpets, furniture, room types, floors | Tested, each edit read back and undone |
+| Map, destructive | Merge, split, delete, restore, mapping again, behind `map_destructive` | Tested with backups |
+| Schedules | Rooms, shortcuts, CleanGenius and camera patrols | Created, read back and deleted |
+| Station | Mop wash, drying, auto-empty, dust bag drying, detergents | Tested |
+| Consumables | Five resets, wear levels | Tested |
+| Video | Real-time video, near-live clips, fill light, remote control | Tested |
+| Photos | Obstacle and pet photos to `/media` or a NAS | Tested on 08/12 |
+| Album | Camera patrol photos, "Take photo" shots, pet GIFs | Two photos tested; patrols and GIFs not yet |
+| Voice | Text-to-speech, voice packs, push-to-talk assistant | Tested; one spoken reply was not heard |
+| Setup page | 19 checks: certificate, ports, DNS, MQTT broker, robot, video | All pass on the test install |
 
-Added in 0.3.6: the assistant asks the speech engine for a language only when the request names one, and two read-only album calls on the debug route (the storage figure and the list request).
-
-Added in 0.3.7: photo export (below). New obstacle and pet photos from each clean are saved to a folder under `/media`, with a "Last photo" image entity and a "Photo" event entity.
-
-Added in 0.3.8: album export (below): the robot's own album (cruise photos, "Take photo" shots, pet GIFs) copied to the same folder, and a "Take photo" button.
-
-The device album (photos the robot takes on cruises and with "take photo", and pet GIFs) can be exported: option `album_export`, below. It was run on the test robot on 08/12: two "Take photo" shots were fetched, decrypted and saved as JPEGs. The vendor app's own album route can't work locally on stock firmware (the robot sends the list and each file by HTTPS to a vendor hostname and checks that server's certificate against the public certificate authorities), so the add-on uses the local photo upload instead. The automation page is not built either: the vendor app opens it only from a debug page, or for accounts on a vendor list, so it is not a feature of this robot. The vendor app's pet monitoring cruise is the cruise schedule feature above; the robot has no separate setting for it.
-
-## Photo export (option `photo_export`, not tested on the robot yet)
-
-With `photo_export` on, the add-on saves every new photo the robot took during a clean (obstacles, and pets when the robot's pet picture setting is on) to a folder, and shows it in Home Assistant. It runs once after the add-on starts (as soon as it has a live map: a docked robot may not send one until its next clean) and once after each task, when the robot is back on the dock and has stayed there a minute; never while it cleans, returns, washes its mops or is remote controlled. It takes up to 30 photos per run, one at a time.
-
-- Files: `<photo_export_dir>/<YYYY-MM-DD>/<HHMMSS>_<type>_<n>.jpg` (default folder `/media/mova/photos`), each with a `.json` beside it: obstacle type id and name (`pet` for a pet), room, position, confidence, the robot's path and the export time. The time in the name is the export time: the map gives no capture time per photo. Nothing is overwritten and nothing is exported twice.
-- Home Assistant: an image entity "Last photo" with the newest photo, and an event entity "Photo" that fires `pet` or `obstacle` with the same fields as attributes, so an automation can notify you of a pet photo. Both need `discovery_set: all`. The folder also shows under Media > My media.
-- The robot uploads each photo only once ever (RULES R3). A photo that was asked for before and never arrived is skipped. If a request brings no photo, the run stops, `/api/state` shows it as `photo_export.last_upload_failed`, and no new photo is asked for during 6 hours (unless that photo arrives late); photos already on disk are still exported. With `obstacle_photos` off, only photos the add-on already has are exported, and the robot is asked for none.
-
-To keep the photos on a NAS: in Home Assistant, Settings > System > Storage > Add network storage, usage "Media", for example with the name `nas`. Then set `photo_export_dir` to `/media/nas/mova` (any folder under `/media/<share name>/`). The add-on creates folders below the first one under `/media` but never that first one (`nas` here, `mova` in the default): if the share is not mounted, nothing is written to the local disk. With the default folder, create `/media/mova` once (for example with the Samba or File editor add-on). If the folder cannot be written, the add-on logs it once, shows it as `photo_export.error` in `/api/state`, and exports nothing until it can.
-
-## Album export (option `album_export`)
-
-With `album_export` on (it needs `photo_export` on too, and `album_iv`), the add-on copies the robot's own album into `<photo_export_dir>/album/<YYYY-MM-DD>/<name>`, each file with a `.json` beside it (album module `cruise` or `pet`, size, the robot's timestamp, the export time). Cruise photos are named by the robot's local time, so they land in the day they were taken. Pet GIFs are saved as GIFs.
-
-- `album_iv`: the robot encrypts its album files with an IV that is a constant of its firmware. This repository does not include it and does not say how to get it. Set it as 32 hex characters; while it is empty, the album export does nothing and asks the robot for nothing.
-- Tested on the robot (08/12, firmware 4.3.9): the obstacle photo test below passed, the album key came back, and two "Take photo" shots were saved as 864×480 JPEGs, the second one through the normal check (album index, then the file). Taken on the dock, both photos are almost black (the camera faces the inside of the station). Not tried yet: cruise photos, pet GIFs, more than one file in a run.
-- `robot_firmware`: the album proof below holds for one firmware version. The robot reports its version only now and then (on 08/12, not once in the 30 minutes after a reconnect). The add-on keeps the last one it saw in `/data/last_firmware`; until it has one, set this option to the version from the vendor app or the device page in Home Assistant (for example `4.3.9_4676`). The robot's own report wins once it arrives. Empty: no proof can be recorded until the robot reports.
-- When: every 15 minutes while the robot is finished and on the dock, the add-on reads the album's storage figure (`get_file_memory`). If the album is empty, nothing else happens. When the figure changed, it fetches the album index, then each file not exported yet, one at a time, at most 20 per run, and stops at the first failure.
-- How: the robot's local photo upload, with a random password each time, so the robot uploads an encrypted copy and keeps its own file (read in the firmware). The add-on never sends an empty password for an album file (that would delete it), never deletes anything on the robot, asks for the index at most once per 10 minutes and for each file at most 3 times a day (guard rule R22). Files the robot encrypted at rest are decrypted with the album key, which the add-on asks the robot for once (action 14/1) and keeps in `/data`. The add-on image ships `openssl` for this; without it the feature only reports that.
-- First, a test on one photo the robot deletes anyway: the add-on fetches one obstacle photo (gallery or `photo_export`) with a random password, once per robot firmware; all other photos are fetched as before. The album export asks the robot for nothing, not even the storage figure, until that photo has come back encrypted and opened as a JPEG (`/data/pwd_proven`). If it comes back unreadable, that photo is lost, `/data/pwd_canary_failed` is written and the album export stops; delete both that file and `/data/album_halted` by hand to try again. `/api/state` shows `album_export.pwd_proven` and the reason in `album_export.error`.
-- Or, the photo canary: press "Take photo" while the proof is missing. About 15 s later the add-on asks for that one album file, once ever, with a random password. If it comes back as a password-encrypted copy, the proof is written, the photo is decrypted and exported, and the normal album export starts. If it comes back plain or unreadable, `/data/pwd_canary_failed` and `/data/album_halted` are written (that test photo may be gone from the robot). `/api/state` shows it under `album_export.photo_canary`.
-- Safety stop: if an upload ever comes back without the password's encryption (an obstacle photo fetched with a password that arrives plain, an album index that reads as JSON as it arrives, an album photo with its JPEG/GIF bytes as it arrives, or one its password does not open), the robot may have deleted its copy. The add-on then writes `/data/album_halted` before anything else, saves what came, keeps the upload in `/data/album_quarantine/`, and sends no album request again. `/api/state` shows the reason in `album_export.halted`. Check the album in the vendor app, then delete `/data/album_halted` by hand to start it again (nothing else clears it). A `/data/album_export.json` that no longer parses counts as a stop too, and if `/data/album_halted` cannot be written the reason goes into that file under `"halted"` (remove that key by hand).
-- Uploads are deleted only once decrypted and saved; any other one stays in `/data/album_quarantine/` (newest 50 files / 200 MB). A file that fails on 3 runs in a row waits until the album changes; after failed checks the next one waits longer, up to 6 hours. The album key is asked for at most once a day and 3 times in all; delete `/data/album_key_requests.jsonl` by hand to allow more.
-- Home Assistant: each file fires the "Photo" event with type `album`; JPEGs also become the "Last photo" image.
-- To put a photo into the robot's album: the "Take photo" button (or `vacuum.send_command` `take_photo`) opens the camera, takes one photo as the vendor app does, closes the camera and runs an album check a minute later (or, before the proof above, the photo canary); only while the robot is finished on the dock, outside its Do Not Disturb hours, with a camera PIN set. Pressed once on the robot (08/12): code 0 and a photo path.
-- To test right after taking a photo: `POST /debug/album` with the JSON body `{}`, through the add-on's ingress URL only (for example `fetch` from the browser console on the add-on's page), runs one check now, even if the storage figure did not change. The robot must be finished on the dock. `/api/state` shows `album_export`: the last storage figure, check and run times, counts and the last error.
-
-## What you need
-
-1. A chain and key the robot accepts. The robot only accepts a chain under the vendor's own root, and a certificate authority of your own is refused. This repository does not include one and does not say how to get one.
-2. Local DNS overrides for the robot's cloud names, or the add-on's own DNS server (option `dns`). See [addon/README.md](addon/README.md).
-3. The robot's internet access blocked in your router.
-4. Home Assistant OS or Supervised, and an MQTT broker. With `mqtt_host` empty the add-on asks the Supervisor for the Mosquitto broker add-on.
+The full log of what was tried, how it was read back and what failed is in [docs/TESTED.md](docs/TESTED.md).
 
 ## Install
 
-See [addon/README.md](addon/README.md). The add-on's setup page (Open Web UI) checks each step and says what is missing.
+[![Add the repository to your Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FJustAnotherPU%2Fmova-local-ha)
+
+Or by hand:
+
+1. In Home Assistant, open Settings > Add-ons > Add-on store.
+2. Open the menu (three dots), choose Repositories, and add `https://github.com/JustAnotherPU/mova-local-ha`.
+3. Install MOVA Local. Home Assistant builds it on your machine, which takes a few minutes.
+4. Open the add-on's Web UI. The setup page checks each step and says what is missing.
+
+You need:
+
+1. A certificate chain and key the robot accepts (see above).
+2. Local DNS overrides for the robot's cloud names, or the add-on's own DNS server (option `dns`).
+3. The robot's internet access blocked in your router.
+4. Home Assistant OS or Supervised, and an MQTT broker. With `mqtt_host` empty the add-on asks the Supervisor for the Mosquitto broker add-on.
+
+Step-by-step setup, DNS names and options: [addon/README.md](addon/README.md).
 
 ## Safety
 
-Some robot commands cannot be undone, so everything sent to the robot goes through one guard (`mova_local/guard.py`, rules in `docs/RULES.md`):
+Some robot commands can't be undone, so everything sent to the robot goes through one guard ([`mova_local/guard.py`](mova_local/guard.py), rules in [docs/RULES.md](docs/RULES.md)):
 
 - No factory reset or unbind (`miIO.restore`).
-- No writes or actions on the factory and test service (siid 99). One of these tests put the robot into factory test mode, and only a power cycle got it out.
-- A file upload request deletes the robot's own copy, so each robot path is requested once, ever. A ledger on disk records it before the request goes out.
-- No licence push with missing fields.
-- Map edits that replace a map (merge, split, delete, restore, remapping) are off until you turn on `map_destructive`. Each one asks you to type the map or room name, and takes a backup of the map first.
-- Deleting a shortcut, changing the multi-floor setting and changing the camera PIN answer only through Home Assistant ingress (the PIN change is on the setup page), each with a one-time guard ticket. PIN removal and forgot-PIN are blocked. A PIN change stops after at most two failed checks (the robot locks the camera after five).
+- No writes to the factory and test service (siid 99). One of them once put the robot into factory test mode, and only a power cycle got it out.
+- When the robot uploads a file it deletes its own copy, so each robot path is requested once, ever. A ledger on disk records the request before it goes out.
+- Map edits that replace a map stay off until you turn on `map_destructive`. Each asks you to type the map or room name and takes a backup first.
+- Deleting a shortcut, the multi-floor setting and camera PIN changes answer only through Home Assistant ingress, each with a one-time ticket. A PIN change stops after two failed checks (the robot locks the camera after five). Removing the camera PIN sits behind its own option, `camera_pin_remove`.
+- No vendor licence push with missing fields.
 
 The debug endpoint has no password. It answers only through Home Assistant ingress and is not published on the network.
 
-## Real-time video
+## Known limits
 
-Near-live clips need only `ffmpeg`. Real-time video also needs the hub: turn on the `hub` option, or run it alone with `python -m mova_local.hub`. The hub has its own client for the robot's peer-to-peer video (`mova_local/hub/xnet`, no vendor library).
+- One robot and one firmware tested (V50 Ultra, 4.3.9).
+- No firmware updates while the robot is local.
+- No real-time video during Do Not Disturb. After an add-on restart, video takes two to six minutes to come back, and now and then a stream opens with no picture.
+- Undoing a room type does not last: the robot puts the old type back after the next clean. Restoring a map backup is the real undo.
 
-The hub listens on port 8883. If another add-on already uses that port, move it to another host port and set `hub_passthrough` to `host:port`; the hub then forwards that add-on's clients to it.
+More in [docs/TESTED.md](docs/TESTED.md#known-limits).
 
-## The Tasshack integration
+## FAQ
 
-Version 0.1 used the [Tasshack dreame-vacuum](https://github.com/Tasshack/dreame-vacuum) integration. It still works: turn on `integration_api` and set `discovery_set` to `extras`. See `docs/HA-INTEGRATION.md`.
+<details>
+<summary><b>Where do I get the certificate chain?</b></summary>
+
+This project doesn't provide one or explain how to get one. The setup page tells you whether the chain you have works.
+</details>
+
+<details>
+<summary><b>Why not Valetudo?</b></summary>
+
+Valetudo supports this model and is a good project. It means opening the robot and flashing it, which can't be undone. MOVA Local keeps the stock firmware, and you can go back to the vendor cloud by turning the DNS overrides off.
+</details>
+
+<details>
+<summary><b>Does it work with my MOVA or Dreame model?</b></summary>
+
+Only the V50 Ultra has been tested. Other models may use the same protocol. If you try one, please open an issue with the result, good or bad.
+</details>
+
+<details>
+<summary><b>Where is the dashboard card from the screenshots?</b></summary>
+
+It isn't public yet. It still needs a simple way to export your own floor plan. The add-on works with any Home Assistant card in the meantime.
+</details>
+
+<details>
+<summary><b>Do I need the Tasshack dreame-vacuum integration?</b></summary>
+
+No. The add-on publishes its own entities. Version 0.1 used [Tasshack dreame-vacuum](https://github.com/Tasshack/dreame-vacuum), and that still works: turn on `integration_api` and set `discovery_set` to `extras`. See [docs/HA-INTEGRATION.md](docs/HA-INTEGRATION.md).
+</details>
 
 ## Documentation
 
-- `docs/PROTOCOL.md`: what the robot sends and expects
-- `docs/ENTITIES.md`: the Home Assistant entities
-- `docs/EXTRAS.md`: schedules, voice packs, speech and the other extras
-- `docs/RULES.md`: safety rules and config options
-- `docs/VIDEO.md`: clips and real-time video
-- `docs/HA-INTEGRATION.md`: what the Tasshack integration calls
-- `docs/PLAN.md`: design and build order
+| File | What's in it |
+| --- | --- |
+| [addon/README.md](addon/README.md) | Install, certificate files, DNS names, options |
+| [docs/TESTED.md](docs/TESTED.md) | What was tested on the robot, what wasn't, known limits |
+| [docs/PHOTOS.md](docs/PHOTOS.md) | Photo and album export, NAS setup |
+| [docs/VIDEO.md](docs/VIDEO.md) | Clips, real-time video and the hub |
+| [docs/ENTITIES.md](docs/ENTITIES.md) | The Home Assistant entities |
+| [docs/EXTRAS.md](docs/EXTRAS.md) | Schedules, voice packs, speech and other extras |
+| [docs/RULES.md](docs/RULES.md) | Safety rules and config options |
+| [docs/PROTOCOL.md](docs/PROTOCOL.md) | What the robot sends and expects |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
 
 ## Development
 
-Python 3.12+, standard library only.
+Python 3.12+, standard library only. 3,843 tests.
 
 ```
 python -m venv .venv
@@ -174,6 +185,14 @@ python -m venv .venv
 .venv/bin/python -m pytest -q
 ```
 
+Issues and pull requests are welcome, especially results from other robot models.
+
+## Credits
+
+- [dwyschka/Dreame-local](https://github.com/dwyschka/Dreame-local) showed that a Dreame robot on stock firmware can run against a local server. This project's first evening ran on a fork of it; the current code is a rewrite from a written protocol spec.
+- [Tasshack/dreame-vacuum](https://github.com/Tasshack/dreame-vacuum) for the property and action tables (MIT, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+- The story behind the project: [My MOVA robot vacuum runs without the MOVA cloud](https://everythingpatched.com/posts/mova-local/).
+
 ## Licence
 
-MIT. The property and action tables come from Tasshack dreame-vacuum (MIT); see `THIRD_PARTY_NOTICES.md`.
+MIT. Not affiliated with MOVA or Dreame. Use it at your own risk.

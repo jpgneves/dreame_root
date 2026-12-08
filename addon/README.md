@@ -5,7 +5,7 @@ MOVA Local stands in for the MOVA cloud on your own network. It runs the MQTT br
 ## Install
 
 1. In Home Assistant, open Settings > Add-ons > Add-on store.
-2. Open the menu (three dots), choose Repositories, and add `https://github.com/JustAnotherPU/mova-local`.
+2. Open the menu (three dots), choose Repositories, and add `https://github.com/JustAnotherPU/mova-local-ha`.
 3. Find MOVA Local in the store and install it. Home Assistant builds it on your machine, which takes a few minutes.
 
 ## What you must bring

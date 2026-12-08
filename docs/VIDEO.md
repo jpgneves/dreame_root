@@ -186,3 +186,9 @@ Our client, `python -m mova_local.hub.xnet` [observed; runs against the robot si
 - Real time: a generic camera with stream source `http://<addon host>:8099/api/live/rt.flv` [unverified].
 - Near-live fallback: a generic camera with stream source `http://<addon host>:8099/api/live/index.m3u8` [unverified].
 - Both are set up by the user (or by the add-on's docs). The add-on does not create camera entities itself.
+
+## Running the hub
+
+Near-live clips need only `ffmpeg`. Real-time video also needs the hub: turn on the `hub` option, or run it alone with `python -m mova_local.hub`. The hub has its own client for the robot's peer-to-peer video (`mova_local/hub/xnet`, no vendor library).
+
+The hub listens on port 8883. If another add-on already uses that port, move it to another host port and set `hub_passthrough` to `host:port`; the hub then forwards that add-on's clients to it.
