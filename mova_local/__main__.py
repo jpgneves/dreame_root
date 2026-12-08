@@ -34,9 +34,9 @@ import time
 from types import SimpleNamespace
 
 from . import cloud_api, config, dnsd, extras, hass_ws, httpd, hub, mapdata, mapvault, preflight, provider, say
-from . import cruise, gallery, mapedit, onboard, photo_export, rooms, settings, shortcuts, station, tasks, teasepet
+from . import album, cruise, gallery, mapedit, onboard, photo_export, rooms, settings, shortcuts, station, tasks, teasepet
 from . import mqtt_codec as m
-from . import uploads, voices, web
+from . import takephoto, uploads, voices, web
 from .ui import map as map_page
 from .ui import setup as setup_page
 from .broker import Broker, tls_context
@@ -438,15 +438,19 @@ async def start(cfg, root, host=None):
     where = binds(cfg, host)
     app = SimpleNamespace(cfg=cfg, store=store, setup_mode=setup_mode, hub=None, dns=None, dns_error=None,
                           api_server=None, uploads=None, uploads_handler=None, discovery=None, robot_peer=None,
-                          held=set(), tasks=set(), photo_export=None)
+                          held=set(), tasks=set(), photo_export=None, album=None, take_photo=None)
     app.ports = port_list(cfg, setup_mode)
     app.port_results = await preflight.check_ports(app.ports)  # O1: before our own listeners hold them
 
     did = cfg.device_id or store.did()  # R7: configured, else persisted on first sight
     app.broker = broker = Broker(did, cfg.device_ip, learn_did=None if cfg.device_id else store.set_did,
                                  integration_api=cfg.integration_api)
+    # R22: the guard and the photo canary read it; the album export runs only with photo_export, outside setup mode
+    store.album_enabled = bool(cfg.album_export and cfg.album_iv and cfg.photo_export and not setup_mode)
     app.guard = guard = Guard(store, advertise_host=cfg.advertise_host, upload_port=cfg.upload_http_port)
     app.robot = robot = Robot(broker, guard, cfg)
+    robot.firmware, robot.remember_firmware = store.last_firmware() or cfg.robot_firmware or None, store.remember_firmware
+    store.firmware = lambda: robot.firmware  # R22: pwd_proven holds for this firmware only
     app.camera = camera = Camera(robot, store, cfg.camera_pin, cfg.rt_url)  # checks rt_url before anything listens
     app.forward = forward = Forward(broker, store, cfg.device_uid, cfg.device_model, cfg.region)
     robot.on_properties(forward.push_properties)
@@ -472,6 +476,13 @@ async def start(cfg, root, host=None):
         FillLight(camera),  # PLAN3: fill light (10001/3), tease-pet sounds (7/2)
         teasepet.TeasePet(),
     ]
+    if cfg.album_export:  # a provider for its debug route; its loop starts below, with photo_export (R22)
+        app.album = album.AlbumExport(robot, guard, store, cfg.photo_export_dir, cfg.album_iv,
+                                      online=lambda: broker.robot_online,
+                                      connected_at=lambda: robot.connected_at)
+        providers.append(app.album)
+    app.take_photo = takephoto.TakePhoto(camera, lambda: robot.connected_at, app.album)  # VIDEO.md §6
+    providers.append(app.take_photo)
     robot.providers = tuple(providers)
     app.ctx = ctx = MapContext(robot, providers)
     app.api = cloud_api.CloudApi(cfg, broker, robot, forward, store)
@@ -542,10 +553,19 @@ async def start(cfg, root, host=None):
         task = asyncio.get_running_loop().create_task(app.photo_export.run(ctx))
         app.tasks.add(task)
         task.add_done_callback(app.tasks.discard)
+    if app.album is not None and app.photo_export is not None:
+        app.album.sink = app.photo_export  # shared "Last photo" image and "Photo" event
+        task = asyncio.get_running_loop().create_task(app.album.run(ctx))
+        app.tasks.add(task)
+        task.add_done_callback(app.tasks.discard)
+    elif app.album is not None:
+        log.warning("album_export needs photo_export on (and a TLS pair): album export is not running")
 
     def state():
         return {**robot.state(), "setup_mode": setup_mode,
                 "photo_export": app.photo_export.status() if app.photo_export is not None else None,
+                "album_export": app.album.status() if app.album is not None and app.album.sink is not None else None,
+                "take_photo": app.take_photo.status() if app.take_photo is not None else None,
                 "hub": app.hub.status.as_dict() if app.hub is not None else None,
                 "dns": None if cfg.dns != "on" else {"running": app.dns is not None, "error": app.dns_error,
                                                      "seen": app.dns.seen() if app.dns is not None else []}}

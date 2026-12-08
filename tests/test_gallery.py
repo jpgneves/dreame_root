@@ -1,12 +1,13 @@
 """Offline tests for the gallery (PHASE2 §A6, §E F7). Every tail, list, frame and file is built here by code."""
 import asyncio
 import json
+import subprocess
 from types import SimpleNamespace
 
 import pytest
 from conftest import DID
 
-from mova_local import frames, gallery, mapdata, photos, web
+from mova_local import cipher, frames, gallery, mapdata, photos, web
 from mova_local.frames import Frame
 from mova_local.guard import Denied
 from mova_local.store import Store
@@ -29,8 +30,9 @@ def obstacle(file=PHOTO, status="2"):
 class Ctx:
     """The parts of provider.Context the gallery uses. call() plays the robot for 4/6 and 6/4."""
 
-    def __init__(self, store, tail=None, cache=None, upload=True, deny=False):
+    def __init__(self, store, tail=None, cache=None, upload=True, deny=False, arrive=None):
         self.store, self.calls, self.upload, self.deny = store, [], upload, deny
+        self.arrive = arrive  # (data, pwd) -> the bytes the robot uploads; default: as fds_hook.sh does
         self.map = mapdata.decode(tail) if tail is not None else None
         self.cache = cache or {}
 
@@ -43,11 +45,19 @@ class Ctx:
         if self.deny:
             raise Denied("R3", "file already requested once")
         if (params["siid"], params["aiid"]) == (4, 6) and self.upload:
-            obj = json.loads(params["in"][0]["value"])["object"]
-            target = self.store.resolve_upload(f"camera/{obj}")
+            body = json.loads(params["in"][0]["value"])
+            target = self.store.resolve_upload(f"camera/{body['object']}")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(JPEG)
+            target.write_bytes((self.arrive or robot_upload)(JPEG, body["pwd"]))
         return {"code": 0, "out": []}
+
+
+def robot_upload(data, pwd):
+    """fds_hook.sh: plain with an empty pwd; with one, encrypt_file_passwd (line 84, the exact command)."""
+    if not pwd:
+        return data
+    return subprocess.run(["openssl", "enc", "-aes-128-ecb", "-pass", f"pass:{pwd}", "-nosalt", "-md", "md5"],
+                          input=data, capture_output=True, check=True).stdout
 
 
 def put(store, obj, data):
@@ -60,8 +70,9 @@ def saved_file(store):
     return store.resolve_upload(f"ali_dreame/{UID}/{DID}/9")
 
 
-def make(tmp_path, request=True, **kw):
+def make(tmp_path, request=True, album=True, **kw):
     store = Store(tmp_path)
+    store.album_enabled, store.firmware = album, lambda: "4.3.9_test"  # the R22 canary runs only for the album
     g = gallery.Gallery(store, lambda: saved_file(store), request)
     return g, Ctx(store, **kw), store
 
@@ -116,10 +127,186 @@ def test_photo_is_requested_once_and_served_from_the_cache_after(tmp_path):
     assert len(ctx.calls) == 1
     method, params, _ = ctx.calls[0]
     assert method == "action" and (params["siid"], params["aiid"]) == (4, 6)
-    assert json.loads(params["in"][0]["value"]) == {"name": PHOTO, "object": "aiimg_42.jpg", "pwd": ""}
+    body = json.loads(params["in"][0]["value"])
+    assert body["name"] == PHOTO and body["object"] == "aiimg_42.jpg"
+    assert body["pwd"] == "" if cipher.openssl_path() is None else len(body["pwd"]) == 32  # R22 canary
     assert store.resolve_upload("data/record/ai_image/42.jpg").read_bytes() == JPEG  # photos.py cache path
     assert get(g, ctx, "/api/gallery/obstacle", "n=0")[0] == 200
     assert len(ctx.calls) == 1  # never a second request
+
+
+needs_openssl = pytest.mark.skipif(cipher.openssl_path() is None, reason="needs the openssl CLI")
+
+
+@needs_openssl
+def test_canary_an_encrypted_photo_proves_the_pwd(tmp_path):
+    g, ctx, store = make(tmp_path, tail={"ai_obstacle": [obstacle()]})
+    assert get(g, ctx, "/api/gallery/obstacle", "n=0")[1] == JPEG
+    assert store.pwd_proven() and not store.album_halted()
+    assert not store.resolve_upload("camera/aiimg_42.jpg").exists() and store.upload_pwd("aiimg_42.jpg") is None
+
+
+@needs_openssl
+def test_canary_a_plain_photo_after_a_pwd_halts_the_album_but_is_served(tmp_path):
+    g, ctx, store = make(tmp_path, tail={"ai_obstacle": [obstacle()]})
+    ctx.arrive = lambda data, pwd: data  # the pwd ignored
+    assert get(g, ctx, "/api/gallery/obstacle", "n=0") == (200, JPEG, {"Content-Type": "image/jpeg"})
+    assert (store.root / "album_halted").is_file() and store.album_halted() and not store.pwd_proven()
+    assert store.resolve_upload("data/record/ai_image/42.jpg").read_bytes() == JPEG
+
+
+@needs_openssl
+def test_canary_an_unreadable_photo_is_quarantined_and_ends_the_canary(tmp_path):
+    g, ctx, store = make(tmp_path, tail={"ai_obstacle": [obstacle(), obstacle(PHOTO2)]})
+    ctx.arrive = lambda data, pwd: b"\x00" * 32
+    assert get(g, ctx, "/api/gallery/obstacle", "n=0")[0] == 404
+    assert [q.name.split("_", 1)[1] for q in (store.root / "album_quarantine").iterdir()] == ["aiimg_42.jpg"]
+    assert store.canary_failed() and store.album_halted() and not store.pwd_proven()
+    ctx.arrive = None
+    assert get(g, ctx, "/api/gallery/obstacle", "n=1")[1] == JPEG
+    assert sent_pwds(ctx)[-1] == ""  # back to the empty pwd: one photo lost at most
+
+
+PHOTO2 = "/data/record/ai_image/43.jpg"
+
+
+def sent_pwds(ctx):
+    return [json.loads(p["in"][0]["value"])["pwd"] for m, p, _ in ctx.calls if (p["siid"], p["aiid"]) == (4, 6)]
+
+
+@needs_openssl
+def test_canary_once_per_firmware_then_empty_pwds(tmp_path):
+    third = obstacle("/data/record/ai_image/44.jpg")
+    g, ctx, store = make(tmp_path, tail={"ai_obstacle": [obstacle(), obstacle(PHOTO2), third]})
+    assert get(g, ctx, "/api/gallery/obstacle", "n=0")[1] == JPEG and store.pwd_proven()
+    assert get(g, ctx, "/api/gallery/obstacle", "n=1")[1] == JPEG
+    assert [len(p) for p in sent_pwds(ctx)] == [32, 0]  # proven: back to 0.3.7
+    store.firmware = lambda: "4.4.0"  # a firmware update: the canary runs once more
+    assert not store.pwd_proven()
+    assert get(g, ctx, "/api/gallery/obstacle", "n=2")[1] == JPEG and store.pwd_proven()
+    assert [len(p) for p in sent_pwds(ctx)] == [32, 0, 32]
+
+
+@needs_openssl
+def test_canary_only_with_the_album_export_and_one_at_a_time(tmp_path, monkeypatch):
+    g, ctx, store = make(tmp_path, album=False, tail={"ai_obstacle": [obstacle(), obstacle(PHOTO2)]})
+    assert get(g, ctx, "/api/gallery/obstacle", "n=0")[1] == JPEG and sent_pwds(ctx) == [""]
+    monkeypatch.setattr(photos, "ANSWER_WITHIN", 0.05)
+    g, ctx, store = make(tmp_path / "b", tail={"ai_obstacle": [obstacle(), obstacle(PHOTO2)]})
+    ctx.upload = False
+    assert get(g, ctx, "/api/gallery/obstacle", "n=0")[0] == 404  # the canary is in flight
+    assert get(g, ctx, "/api/gallery/obstacle", "n=1")[0] == 404
+    assert [len(p) for p in sent_pwds(ctx)] == [32, 0]  # no second canary while one is pending
+
+
+class Flaky:
+    """The robot as the audit repro has it: request 1 times out (sent, upload late); then mode."""
+
+    def __init__(self, mode, store):
+        self.mode, self.sent, self.store = mode, [], store
+
+    async def call(self, method, params, timeout=None, origin=None):
+        from mova_local.broker import RobotOffline
+        if self.mode == "offline":  # robot.call checks reachability before the guard: nothing ledgered or sent
+            raise RobotOffline("robot not connected")
+        self.sent.append(json.loads(params["in"][0]["value"]))
+        if self.mode == "deny":
+            raise Denied("R3", "asked once")
+        self.store.ledger_add(PHOTO)  # what the guard does before the publish
+        if self.mode == "drop":
+            raise RobotOffline("robot connection changed")
+        raise TimeoutError
+
+
+@needs_openssl
+@pytest.mark.parametrize("second", ["none", "deny", "again", "drop"])
+def test_audit_repro_a_late_canary_arrival_is_served_as_jpeg(tmp_path, monkeypatch, second):
+    monkeypatch.setattr(photos, "ANSWER_WITHIN", 0.05)
+    store = Store(tmp_path)
+    store.album_enabled, store.firmware = True, lambda: "4.3.9_test"
+    robot = Flaky("drop" if second == "drop" else "ok", store)
+    ph = photos.Photos(robot, store, pwd=True)
+    assert asyncio.run(ph.get(PHOTO)) is None  # request 1: sent (or perhaps sent), upload late
+    p1 = robot.sent[0]["pwd"]
+    assert len(p1) == 32 and store.upload_pwd("aiimg_42.jpg") == p1  # H2: kept even after RobotOffline
+    if second in ("deny", "again"):  # a gallery click while it is in flight
+        robot.mode = "deny" if second == "deny" else "ok"
+        assert asyncio.run(ph.get(PHOTO)) is None
+        assert len(robot.sent) == 1 and store.upload_pwd("aiimg_42.jpg") == p1  # H1: never sent, never replaced
+    put(store, "camera/aiimg_42.jpg", robot_upload(JPEG, p1))
+    assert asyncio.run(ph.get(PHOTO)) == JPEG and store.pwd_proven()
+
+
+@needs_openssl
+def test_offline_before_the_guard_forgets_the_pwd_and_asks_later(tmp_path, monkeypatch):
+    monkeypatch.setattr(photos, "ANSWER_WITHIN", 0.05)
+    store = Store(tmp_path)
+    store.album_enabled, store.firmware = True, lambda: "4.3.9_test"
+    robot = Flaky("offline", store)
+    ph = photos.Photos(robot, store, pwd=True)
+    assert asyncio.run(ph.get(PHOTO)) is None and store.upload_pwd("aiimg_42.jpg") is None
+    robot.mode = "ok"
+    assert asyncio.run(ph.get(PHOTO)) is None and len(robot.sent) == 1  # asked once it is reachable
+
+
+@needs_openssl
+def test_no_canary_while_the_firmware_is_unknown(tmp_path):
+    g, ctx, store = make(tmp_path, tail={"ai_obstacle": [obstacle()]})
+    store.firmware = lambda: None
+    assert get(g, ctx, "/api/gallery/obstacle", "n=0")[1] == JPEG and sent_pwds(ctx) == [""]
+
+
+def test_a_photo_already_in_the_ledger_is_never_requested(tmp_path):
+    g, ctx, store = make(tmp_path, tail={"ai_obstacle": [obstacle()]})
+    store.ledger_add(PHOTO)
+    assert get(g, ctx, "/api/gallery/obstacle", "n=0")[0] == 404 and ctx.calls == []
+    assert store.upload_pwd("aiimg_42.jpg") is None
+
+
+@needs_openssl
+def test_two_takers_of_one_arrival(tmp_path):
+    import threading
+    store = Store(tmp_path)
+    store.firmware = lambda: "4.3.9_test"
+    store.upload_pwd_set("aiimg_42.jpg", "a1B2c3D4e5F6g7H8", PHOTO)
+    put(store, "camera/aiimg_42.jpg", robot_upload(JPEG, "a1B2c3D4e5F6g7H8"))
+    cache = store.resolve_upload("data/record/ai_image/42.jpg")
+    arrival = store.resolve_upload("camera/aiimg_42.jpg")
+    out, errors = [], []
+
+    def take(ph):
+        try:
+            out.append(ph._take(cache, arrival))
+        except Exception as e:  # noqa: BLE001 - the test reports it
+            errors.append(e)
+    takers = [threading.Thread(target=take, args=(photos.Photos(None, store, request=False),)) for _ in range(4)]
+    for t in takers:
+        t.start()
+    for t in takers:
+        t.join()
+    assert errors == [] and out == [JPEG] * 4 and not arrival.exists()
+    assert not [f for f in cache.parent.iterdir() if f.name.startswith(".")]  # no temp file left
+
+
+@needs_openssl
+def test_canary_a_late_encrypted_arrival_opens_with_the_stored_pwd(tmp_path, monkeypatch):
+    monkeypatch.setattr(photos, "ANSWER_WITHIN", 0.05)
+    g, ctx, store = make(tmp_path, tail={"ai_obstacle": [obstacle()]})
+    ctx.upload = False
+    assert get(g, ctx, "/api/gallery/obstacle", "n=0")[0] == 404
+    pwd = store.upload_pwd("aiimg_42.jpg")
+    assert pwd and (tmp_path / "secrets" / "upload_pwds.json").stat().st_mode & 0o077 == 0  # on disk, 0600
+    put(store, "camera/aiimg_42.jpg", robot_upload(JPEG, pwd))  # after a restart: a new Photos, as photo_export's
+    assert asyncio.run(photos.Photos(None, store, request=False).get(PHOTO)) == JPEG and store.pwd_proven()
+
+
+def test_canary_a_denied_request_forgets_its_pwd(tmp_path):
+    g, ctx, store = make(tmp_path, tail={"ai_obstacle": [obstacle()]}, deny=True)
+    assert get(g, ctx, "/api/gallery/obstacle", "n=0")[0] == 404
+    assert store.upload_pwd("aiimg_42.jpg") is None
+    put(store, "camera/aiimg_42.jpg", JPEG)  # an older empty-pwd request's arrival: plain, and fine
+    ctx.deny = False
+    assert get(g, ctx, "/api/gallery/obstacle", "n=0")[1] == JPEG and not store.album_halted()
 
 
 def test_photo_already_cached_sends_nothing(tmp_path):

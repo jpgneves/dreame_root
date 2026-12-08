@@ -217,6 +217,8 @@ def test_room_from_the_saved_map_with_float_positions(tmp_path, monkeypatch):
     (DOCKED, True),
     ({(2, 1): (6, 0), (3, 2): (1, 0)}, True),  # charging
     ({(2, 1): (8, 0), (3, 2): (2, 0), (4, 7): (0, 0), (4, 25): (2, 0)}, True),  # drying after the wash
+    ({(2, 1): (35, 0), (3, 2): (3, 0), (4, 7): (0, 0)}, True),  # dust bag drying, charge complete (live 08/12: 3 h after a clean)
+    ({(2, 1): (35, 0), (3, 2): (1, 0), (4, 7): (1, 0)}, False),  # dust bag drying in the middle of a task
     ({(2, 1): (6, 0), (3, 2): (1, 0), (4, 7): (1, 0)}, False),  # charging in the middle of a task
     ({(2, 1): (9, 0), (3, 2): (1, 0), (4, 25): (1, 0)}, False),  # washing
     ({(2, 1): (1, 0)}, False),  # sweeping
@@ -286,7 +288,7 @@ def test_image_and_event_configs_and_image_state(tmp_path):
     assert image["image_topic"] == f"{BASE}/image/last_photo/image"
     assert image["default_entity_id"] == "image.mova_v50_last_photo"
     event = configs[f"homeassistant/event/mova_local_{DID}_photo/config"]
-    assert event["name"] == "Photo" and event["event_types"] == ["pet", "obstacle"]
+    assert event["name"] == "Photo" and event["event_types"] == ["pet", "obstacle", "album"]
     assert event["state_topic"] == f"{BASE}/event/photo/event"
     states = d.states(DID)
     assert states[f"{BASE}/image/last_photo/image"] == JPEG

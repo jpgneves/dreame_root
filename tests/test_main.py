@@ -41,7 +41,7 @@ import pytest  # noqa: E402
 from conftest import DID, Client, http_request  # noqa: E402
 
 from mova_local import commands, discovery, gallery, hub, mapdata, mapedit, onboard, preflight, rooms  # noqa: E402
-from mova_local import camera, cruise, extras, settings, shortcuts, station, tasks, teasepet, web  # noqa: E402
+from mova_local import camera, cruise, extras, settings, shortcuts, station, takephoto, tasks, teasepet, web  # noqa: E402,E501
 from mova_local.config import Config  # noqa: E402
 from mova_local.frames import Frame, encode  # noqa: E402
 from mova_local.ui import map as map_page  # noqa: E402
@@ -263,7 +263,7 @@ def test_startup_smoke_every_provider_route_and_suffix(tls_files, tmp_path, fake
             assert kinds == [tasks.Tasks, station.Station, settings.Settings, gallery.Gallery, rooms.Rooms,
                              mapedit.MapEdit, onboard.Onboard, entry.SetupRoutes, setup_page.SetupPage,
                              map_page.MapPage, shortcuts.Shortcuts, cruise.Cruise, camera.FillLight,
-                             teasepet.TeasePet]
+                             teasepet.TeasePet, takephoto.TakePhoto]
             edit, page = app.ctx.providers[5], app.ctx.providers[9]
             assert page._destructive() is edit.destructive_enabled is False and page._live_frame() is None
             assert app.robot.providers == app.ctx.providers and app.discovery.ctx is app.ctx
@@ -653,3 +653,39 @@ def test_mqtt_from_supervisor_fills_only_an_empty_host():
         assert entry.mqtt_from_supervisor(cfg, bad, resolves=lambda h: True) is cfg
     mine = dataclasses.replace(cfg, mqtt_host="192.0.2.20")
     assert entry.mqtt_from_supervisor(mine, svc, resolves=lambda h: True) is mine
+
+
+def test_album_export_wiring(tls_files, tmp_path, monkeypatch):
+    """album_export with photo_export: a provider with an ingress-only debug route, its loop, and /api/state."""
+    async def go():
+        app = await entry.start(wcfg(tls_files, photo_export=True, album_export=True, album_iv="ab" * 16), tmp_path,
+                                "127.0.0.1")
+        try:
+            assert app.album in app.ctx.providers and app.album.sink is app.photo_export
+            assert app.store.album_enabled is True  # R22: the guard and the photo canary read it
+            app.robot.firmware = "4.3.9_test"
+            assert app.store.firmware() == "4.3.9_test"
+            port = app.web.sockets[0].getsockname()[1]
+            state = json.loads((await http_request(port, "GET", "/api/state", tls=False))[2])
+            assert state["album_export"]["exported"] == 0 and state["album_export"]["halted"] is None
+            hdr = {"Content-Type": "application/json"}
+            assert (await http_request(port, "POST", "/debug/album", b"{}", hdr, tls=False))[0] == 403  # loopback
+            monkeypatch.setattr(web, "INGRESS_PEERS", {"127.0.0.1"})
+            status, _, body = await http_request(port, "POST", "/debug/album", b"{}", hdr, tls=False)
+            assert status == 409 and "dock" in json.loads(body)["error"]  # no robot: never finished on the dock
+        finally:
+            await entry.stop(app)
+    run(go())
+
+
+def test_album_export_without_photo_export_does_not_run(tls_files, tmp_path):
+    async def go():
+        app = await entry.start(wcfg(tls_files, album_export=True), tmp_path, "127.0.0.1")
+        try:
+            assert app.store.album_enabled is False  # no photo_export, no album_iv: album requests refused
+            port = app.web.sockets[0].getsockname()[1]
+            state = json.loads((await http_request(port, "GET", "/api/state", tls=False))[2])
+            assert state["album_export"] is None and app.album.sink is None
+        finally:
+            await entry.stop(app)
+    run(go())

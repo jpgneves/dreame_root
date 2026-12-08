@@ -1,6 +1,6 @@
 # Kept flat (one "key: value" per line, values quoted) so tests/test_addon_packaging.py can read it without a YAML library.
 name: "MOVA Local"
-version: "0.3.7"
+version: "0.3.8"
 slug: "mova_local"
 description: "Local stand-in for the MOVA cloud: robot MQTT broker, uploads, real-time video hub and a setup page"
 arch:
@@ -59,6 +59,9 @@ options:
   obstacle_photos: true
   photo_export: false
   photo_export_dir: "/media/mova/photos"
+  album_export: false
+  robot_firmware: ""
+  album_iv: ""
   map_destructive: false
   camera_pin: ""
   camera_pin_change: false
@@ -101,6 +104,9 @@ schema:
   obstacle_photos: "bool"
   photo_export: "bool"
   photo_export_dir: "str"
+  album_export: "bool"
+  robot_firmware: "str?"
+  album_iv: "password?"
   map_destructive: "bool"
   camera_pin: "password?"
   camera_pin_change: "bool"

@@ -26,6 +26,18 @@ Phase 3 (PLAN3 §2):
   06/12), and 28 (automation) is denied from every origin.
 - R20: 10001/3 is one piid 9 item {"value": "40".."101", "session"?}; 7/2 `in` is empty or one piid 4 item 684-688;
   miIO.config_tz is internal only with exactly {"tz": an IANA-looking name}.
+- R22 (album export): a 4/6 of a /data/fileManage/ name is internal only, with a pwd [A-Za-z0-9]{16,32} (the robot
+  then keeps its file), a fresh album_<hex> object, and a rate limit; the name is conf.json or a file the last
+  conf.json listed (issue_album). No empty pwd there ever. 14/1 (album key exchange) is internal only, one piid 5
+  base64 DER public key, at most once per 24 h and KEY_TOTAL times ever (album_key_requests.jsonl, removed by hand
+  to allow more). Both are refused while /data/album_halted exists (or the halt could not be written, or
+  album_export.json does not parse) and until /data/pwd_proven exists (an obstacle photo fetched with a pwd came
+  back ECB-encrypted on the firmware the robot reports now), and while album_export is off or album_iv empty
+  (store.album_enabled). An ai_image 4/6 may carry such a pwd too, internal only, still ledgered once ever (R3).
+  The photo canary: before pwd_proven, the one album 4/6 allowed is the file a Take photo just made
+  (issue_photo_canary: /data/image/upload/<17 digits>.jpg -> /data/fileManage/<same>.jpg, recorded in
+  /data/photo_canary.json on the firmware the robot reports), with such a pwd, while no other canary is in flight
+  (store.canary_pending), no canary failed, and that name was never in the album request log (once ever).
 Ticket kinds: map, restore, mapping, pin, pin_remove, pin_set, pin_arm, shortcut, multi_floor (guard.issue_edit).
 """
 import base64
@@ -55,8 +67,24 @@ TX_KEYS = ("vendor", "productKey", "deviceName", "deviceSecret")
 
 # R2 names. ai_image ids follow HA-INTEGRATION §7, capped and never starting with a dot.
 AI_IMAGE = re.compile(r"/data/record/ai_image/(?!\.)[A-Za-z0-9_.-]{1,128}\.jpg")
-ISSUABLE = (re.compile(r"/data/log/ai_record/[A-Za-z0-9_-]{1,128}\.h264"),
-            re.compile(r"/data/fileManage/[0-9]{1,32}\.jpg"))
+# R22: a /data/fileManage/ name is never issued here: with an empty pwd the robot deletes the album file
+ISSUABLE = (re.compile(r"/data/log/ai_record/[A-Za-z0-9_-]{1,128}\.h264"),)
+# R22 (album export, firmware analysis 07/12, unverified live). fds_hook.sh:265-279, 363, 405: with a non-empty pwd
+# the robot uploads an encrypted /tmp copy and deletes only the copy; with an empty pwd it deletes the original.
+# The pwd is pasted into a shell line (msgcvt DoFdsFileUpload "PASSWD='%s'"), so it is plain alphanumerics.
+ALBUM_DIR = "/data/fileManage/"
+ALBUM_INDEX = ALBUM_DIR + "conf.json"
+ALBUM_NAME = re.compile(r"[0-9A-Za-z_-]{1,64}\.(jpg|gif)")
+ALBUM_PWD = re.compile(r"[A-Za-z0-9]{16,32}")
+ALBUM_OBJECT = re.compile(r"album_[0-9a-f]{32}\.(json|jpg|gif)")
+TAKEN_PHOTO = re.compile(r"/data/image/upload/([0-9]{17})\.jpg")  # a Take photo reply path (takephoto.py)
+ALBUM_INDEX_PERIOD = 600.0  # s: conf.json at most once per 10 min
+ALBUM_FILE_TRIES, ALBUM_FILE_PERIOD = 3, 86400.0  # each album file at most 3 requests per day
+KEY_PERIOD, KEY_TOTAL = 86400.0, 3  # 14/1 at most once a day, 3 times in all
+# 14/1 (msgcvt MsgConfig::ActPrivateKey, CalPrivateKey): in = one piid 5 item, the base64 DER of an RSA public key
+# (convertToPEM wraps it in BEGIN/END PUBLIC KEY); the reply is the album file key, RSA-OAEP encrypted with it.
+KEY_EXCHANGE, KEY_PIID = (14, 1), 5
+PUBLIC_KEY = re.compile(r"[A-Za-z0-9+/]{200,2000}={0,2}")
 OBJECT = re.compile(r"(?!\.)[A-Za-z0-9_.-]{1,128}")
 ISSUE_TTL = 120.0  # seconds an issued clip/photo name stays valid
 DID = re.compile(r"[0-9]{1,20}")
@@ -114,6 +142,10 @@ class Denied(Exception):
     def __init__(self, rule, reason):
         super().__init__(f"{rule}: {reason}")
         self.rule = rule
+
+
+class Throttled(Denied):
+    """R22: an album request refused by its rate limit only; nothing was sent or logged."""
 
 
 def _deny_unless(ok, rule, reason):
@@ -207,6 +239,15 @@ def digest(method, params):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def _public_key(v):
+    """R22: base64 (no armour, no line breaks) of a DER SEQUENCE, the form convertToPEM wraps."""
+    try:
+        return isinstance(v, str) and PUBLIC_KEY.fullmatch(v) is not None \
+            and base64.b64decode(v, validate=True)[:1] == b"\x30"
+    except (binascii.Error, ValueError):
+        return False
+
+
 def _as_int(v):
     """How a lenient firmware parser could read v (atoi-like) [inferred]; None when it reads no number."""
     if isinstance(v, bool):
@@ -218,11 +259,13 @@ def _as_int(v):
 
 
 class Guard:
-    def __init__(self, store, clock=time.monotonic, advertise_host="", upload_port=None):
-        """advertise_host and upload_port build the only URL a map restore may carry (R15); unset denies restores."""
+    def __init__(self, store, clock=time.monotonic, advertise_host="", upload_port=None, wall=time.time):
+        """advertise_host and upload_port build the only URL a map restore may carry (R15); unset denies restores.
+        wall: epoch clock of the persisted album request log (R22)."""
         self.store = store
-        self._clock = clock
+        self._clock, self._wall = clock, wall
         self._issued = {}  # path -> deadline
+        self._album = frozenset()  # R22: album file paths listed in the last conf.json read
         self._tickets = {}  # (kind, digest) -> (deadline, vault name or None)
         self._restore_base = f"http://{advertise_host}:{upload_port}/mapvault/" if advertise_host and upload_port else None
 
@@ -231,6 +274,21 @@ class Guard:
         if not isinstance(path, str) or not any(p.fullmatch(path) for p in ISSUABLE):
             raise ValueError("only fresh clip or photo paths can be issued")
         self._issued[path] = self._clock() + ISSUE_TTL
+
+    def issue_album(self, names):
+        """R22: the album file names of the conf.json just read replace the previous set. Returns the paths kept."""
+        self._album = frozenset(ALBUM_DIR + n for n in names if isinstance(n, str) and ALBUM_NAME.fullmatch(n))
+        return self._album
+
+    def issue_photo_canary(self, path):
+        """R22 photo canary: the album file of a photo the add-on's Take photo just made (path: the robot's reply,
+        exactly /data/image/upload/<17 digits>.jpg) becomes the one album name allowed before pwd_proven. Returns the
+        album name, or None when one sent earlier is still outstanding."""
+        m = TAKEN_PHOTO.fullmatch(path) if isinstance(path, str) else None
+        if m is None:
+            raise ValueError("only a Take photo reply path can be issued as the photo canary")
+        name = f"{ALBUM_DIR}{m[1]}.jpg"
+        return name if self.store.photo_canary_offer(name, self.store.firmware(), self._wall()) else None
 
     def issue_edit(self, kind, digest, name=None):
         """R14: allow one INTERNAL call within TICKET_TTL whose digest(method, params) is digest.
@@ -348,6 +406,12 @@ class Guard:
             _deny_unless(not items or (len(items) == 1 and items[0]["piid"] == TEASE_PIID
                                        and type(items[0]["value"]) is int and items[0]["value"] in TEASE_SOUNDS),
                          "R20", "7/2 takes no input, or one piid 4 sound 684-688")
+        elif pair == KEY_EXCHANGE:
+            _deny_unless(origin == INTERNAL and len(items) == 1 and items[0]["piid"] == KEY_PIID
+                         and _public_key(items[0]["value"]), "R22",
+                         "14/1 is internal only, one piid 5 item holding a base64 DER public key")
+            self._album_allowed()
+            self._key_request()
         if pair == (4, 6):
             out["in"] = [{"piid": 10, "value": self._upload(items, origin)}]
         elif pair == MAP_EDIT:
@@ -447,12 +511,18 @@ class Guard:
             body = json.loads(items[0]["value"], object_pairs_hook=_no_duplicates)
         except ValueError:
             raise Denied("R2", "upload value is not valid JSON") from None
-        _deny_unless(_keys(body, UPLOAD_KEYS, UPLOAD_KEYS) and body["pwd"] == ""
+        _deny_unless(_keys(body, UPLOAD_KEYS, UPLOAD_KEYS) and isinstance(body["pwd"], str)
                      and isinstance(body["object"], str) and OBJECT.fullmatch(body["object"])
                      and isinstance(body["name"], str), "R2", "upload value has the wrong shape")
-        name = body["name"]
+        name, pwd = body["name"], body["pwd"]
+        if "fileManage" in name:  # any spelling of the album folder: never the empty-pwd path below (R22)
+            return self._album_upload(body, origin)
+        photo = AI_IMAGE.fullmatch(name) is not None
+        # R22 canary: an obstacle photo may be fetched with a pwd (the robot then sends an ECB copy)
+        _deny_unless(pwd == "" or (photo and origin == INTERNAL and ALBUM_PWD.fullmatch(pwd) is not None), "R2",
+                     "upload value has the wrong shape")
         issued = origin == INTERNAL and self._issued.get(name, 0) > self._clock()
-        _deny_unless(AI_IMAGE.fullmatch(name) or issued, "R2", "file not on the upload allowlist")
+        _deny_unless(photo or issued, "R2", "file not on the upload allowlist")
         canonical = json.dumps(_canon(body, UPLOAD_KEYS), separators=(",", ":"))
         try:
             fresh = self.store.ledger_add(name)
@@ -461,6 +531,78 @@ class Guard:
         _deny_unless(fresh, "R3", "file already requested once")
         self._issued.pop(name, None)
         return canonical
+
+    def _album_upload(self, body, origin):
+        """R22: a keep-original copy of conf.json or of a file the last conf.json listed. Internal only, pwd
+        [A-Za-z0-9]{16,32} (never empty: that deletes the album file), an object never used before, rate-limited.
+        Each passing request is appended to the album request log before it is published (no R3 ledger line: the
+        robot keeps the file)."""
+        name, obj, pwd = body["name"], body["object"], body["pwd"]
+        _deny_unless(origin == INTERNAL, "R22", "album uploads are internal only")
+        _deny_unless(ALBUM_PWD.fullmatch(pwd) is not None, "R22", "album uploads need a pwd of 16-32 letters/digits")
+        canary = not self.store.pwd_proven()
+        self._album_allowed(proof=not canary)
+        index = name == ALBUM_INDEX
+        if canary:
+            self._photo_canary(name, obj)
+        else:
+            _deny_unless(index or name in self._album, "R22", "album file not listed in the last conf.json")
+        ext = "json" if index else name.rsplit(".", 1)[1]
+        _deny_unless(ALBUM_OBJECT.fullmatch(obj) is not None and obj.endswith("." + ext), "R22",
+                     "album object must be album_<32 hex>.<ext of the file>")
+        now = self._wall()
+        period, tries = (ALBUM_INDEX_PERIOD, 1) if index else (ALBUM_FILE_PERIOD, ALBUM_FILE_TRIES)
+        refused = []
+
+        def accept(entries):
+            if any(e.get("object") == obj for e in entries):
+                refused.append("object already used")
+            elif canary and any(e.get("name") == name for e in entries):
+                refused.append("the photo canary file was requested before (once ever)")
+            # a future time (clock set back) counts as recent: the limit only gets stricter
+            elif sum(e.get("name") == name and now - e.get("t", now) < period for e in entries) >= tries:
+                refused.append("rate")
+            return not refused
+        try:
+            added = self.store.album_request_add({"t": now, "name": name, "object": obj}, accept)
+        except (OSError, ValueError):
+            raise Denied("R22", "album request log unavailable") from None
+        if not added:
+            if refused == ["rate"]:
+                raise Throttled("R22", "album request rate limit")
+            raise Denied("R22", refused[0] if refused else "album request refused")
+        return json.dumps({"name": name, "object": obj, "pwd": pwd}, separators=(",", ":"))
+
+    def _album_allowed(self, proof=True):
+        _deny_unless(self.store.album_enabled, "R22", "album export is off or album_iv is empty")
+        reason = self.store.album_halt_reason()
+        _deny_unless(reason is None, "R22", "album export halted; remove /data/album_halted by hand to resume")
+        _deny_unless(not proof or self.store.pwd_proven(), "R22", "no photo fetched with a pwd came back encrypted yet")
+
+    def _photo_canary(self, name, obj):
+        """R22: before pwd_proven, only the issued photo canary (issue_photo_canary), one canary in flight at most."""
+        st = self.store
+        _deny_unless(not st.canary_failed(), "R22", "a pwd canary failed; remove /data/pwd_canary_failed by hand")
+        rec, fw = st.photo_canary(), st.firmware()
+        _deny_unless(rec is not None and rec["name"] == name, "R22",
+                     "before the pwd proof only the photo canary (a Take photo file) may be asked for")
+        _deny_unless(isinstance(fw, str) and fw != "" and rec.get("fw") == fw, "R22",
+                     "the photo canary was issued on another (or an unknown) firmware")
+        _deny_unless(not st.canary_pending(exclude=obj), "R22", "another pwd canary is still in flight")
+
+    def _key_request(self):
+        """R22: log the 14/1 (fsynced, before the publish) unless one was sent in the last KEY_PERIOD or KEY_TOTAL
+        were sent in all."""
+        now = self._wall()
+
+        def accept(entries):  # a future time (clock set back) counts as recent
+            return len(entries) < KEY_TOTAL and not any(now - e["t"] < KEY_PERIOD for e in entries)
+        try:
+            added = self.store.key_request_add(now, accept)
+        except (OSError, ValueError):
+            raise Denied("R22", "album key request log unavailable") from None
+        _deny_unless(added, "R22", f"14/1 at most once a day and {KEY_TOTAL} times in all "
+                                   "(remove /data/album_key_requests.jsonl by hand to allow more)")
 
     def _licence(self, params, origin):
         if origin == INTERNAL:

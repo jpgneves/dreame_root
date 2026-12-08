@@ -123,6 +123,12 @@ def test_device_list_info_and_otc(tls_files, tmp_path):
             _, body = await api(aport, "/dreame-user-iot/iotstatus/devOTCInfo", {"did": DID})
             assert body["data"]["otcInfo"]["params"] == {"model": MODEL, **otc}
             assert app.robot.firmware == "4.3.9_2"
+            # the same fields one level up (live 07/12: the nested form never set the firmware)
+            flat = {"fw_ver": "4.3.9_3", "hw_ver": "Linux"}
+            await c.publish(ROBOT_STATUS, dumps({"id": 4, "data": {"method": "_otc.info", "params": flat}}))
+            _, body = await api(aport, "/dreame-user-iot/iotstatus/devOTCInfo", {"did": DID})
+            assert body["data"]["otcInfo"]["params"] == {"model": MODEL, **flat}
+            assert app.robot.firmware == "4.3.9_3"
     run(go())
 
 

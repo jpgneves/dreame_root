@@ -273,3 +273,34 @@ def test_ledger_import_refuses_a_bad_file_without_merging(tmp_path):
     assert s.ledger_add("/data/record/ai_image/1_1.jpg") is True  # nothing was merged
     with pytest.raises(FileNotFoundError):
         s.ledger_import(tmp_path / "missing.txt")
+
+
+def test_quarantine_keeps_uploads_0700_and_drops_the_oldest_beyond_the_cap(tmp_path, monkeypatch):
+    import mova_local.store as store_mod
+    monkeypatch.setattr(store_mod, "QUARANTINE_FILES", 3)
+    monkeypatch.setattr(store_mod, "QUARANTINE_BYTES", 25)
+    s = store_mod.Store(tmp_path)
+    up = tmp_path / "uploads" / "camera"
+    up.mkdir(parents=True)
+    kept = []
+    for i in range(5):
+        f = up / f"album_{i}.jpg"
+        f.write_bytes(b"x" * 10)
+        kept.append(s.quarantine(f))
+        assert not f.exists()
+    folder = tmp_path / store_mod.QUARANTINE
+    assert (folder.stat().st_mode & 0o777) == 0o700
+    assert sorted(folder.iterdir()) == kept[-2:]  # 25 bytes: two of ten; the newest always stays
+    big = up / "album_big.jpg"
+    big.write_bytes(b"y" * 100)
+    assert s.quarantine(big).read_bytes() == b"y" * 100  # over the cap alone: still kept
+    assert s.quarantine(up / "missing.jpg") is None
+
+
+def test_last_firmware_survives_a_restart(tmp_path):
+    s = Store(tmp_path)
+    assert s.last_firmware() is None
+    s.remember_firmware("4.3.9_4676")
+    s.remember_firmware(None)  # an unknown version never erases the last one
+    s.remember_firmware("bad\nvalue")
+    assert Store(tmp_path).last_firmware() == "4.3.9_4676"

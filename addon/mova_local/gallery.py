@@ -178,7 +178,7 @@ class Gallery:
     def photos(self, ctx):
         """The one photos.Photos of the add-on's map side (this page and photo_export.py share its lock)."""
         if self._photos is None:
-            self._photos = Photos(_Robot(ctx), self.store, self.request_photos)
+            self._photos = Photos(_Robot(ctx), self.store, self.request_photos, pwd=True)  # R22 canary
         return self._photos
 
     def configs(self, ctx):

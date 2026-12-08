@@ -298,6 +298,7 @@ Tease-pet sounds live-tested 06/12 (code 0 for all five, 4.22 unchanged). Fill l
 | `video_fill_light` | number (40..100 %, config) | 10001.9; write 10001/3 piid 9 | 10001.9 has been read | a real-time viewer is open and the value is 40..100 |
 | `video_fill_light_auto` | switch (config) | 10001.9 = `"101"`; off writes `"40"` | 10001.9 has been read | a real-time viewer is open |
 | `tease_pet_meow`, `tease_pet_woof`, `tease_pet_footsteps`, `tease_pet_purring`, `tease_pet_tick_tock` | button | 7/2 piid 4 = 684..688 (4.22 bit 16 set first when off) | 4.22 reads as an int | 4.22 reads as an int; one sound per 5 s |
+| `take_photo` (`takephoto.py`; also `vacuum.send_command` `take_photo`, no params) | button | camera viewer opened (PIN verify, monitor start), then 10001/1 piid 5 `{"operType":"takephoto","operation":"start","session"}` (vendor app main_models_Monitor.js:165-170), viewer closed; reply logged (live 08/12: code 0, `/data/image/upload/20261208071009207.jpg`); on code 0 with such a path, before the pwd proof, its album file becomes the photo canary (asked for 15 s later, RULES R22), else an album check in 60 s | `camera_pin` is set | `camera_pin` is set. Refused (log + `take_photo.error` in `/api/state`, nothing sent) unless finished on the dock and not in remote control, no enabled DND period (5.4) covers the add-on's local time, and the camera has a PIN (no "no PIN" marker, no PIN latch) |
 
 ### 5.10 Photo export (`photo_export.py`; `all` set, only with the option `photo_export` on)
 Built in (discovery.py), not through the provider seam: the seam has no `image` or `event` component, and an event must not be retained. Not tested against a real Home Assistant yet.
@@ -305,7 +306,9 @@ Built in (discovery.py), not through the provider seam: the seam has no `image` 
 | Suffix | Component | Topic | Payload |
 |---|---|---|---|
 | `last_photo` | image (name: Last photo, `content_type: image/jpeg`) | `image_topic` `<base>/image/last_photo/image`, attributes `<base>/image/last_photo/attributes` | the newest exported JPEG, retained (so HA shows it after a restart), sent when it changes; at most 1 MB (`IMAGE_MAX`). Attributes: the sidecar |
-| `photo` | event (name: Photo, `event_types` `pet`, `obstacle`) | `state_topic` `<base>/event/photo/event` | one non-retained JSON per exported photo: `event_type` plus the sidecar fields (`type`, `type_name`, `room_id`, `room_name`, `x`, `y`, `possibility`, `object_id`, `robot_path`, `exported_at`, `time_source`, `file`). Queued (30 at most) while HA's broker is away |
+| `photo` | event (name: Photo, `event_types` `pet`, `obstacle`, `album`) | `state_topic` `<base>/event/photo/event` | one non-retained JSON per exported photo: `event_type` plus the sidecar fields (`type`, `type_name`, `room_id`, `room_name`, `x`, `y`, `possibility`, `object_id`, `robot_path`, `exported_at`, `time_source`, `file`). Queued (30 at most) while HA's broker is away |
+
+Album export (`album.py`, option `album_export`, RULES R22): the same two entities. Each album file fires `event_type` `album` with `module`, `size`, `robot_timestamp`, `robot_path`, `exported_at`, `file`; a `.jpg` also becomes the "Last photo" image (a `.gif` does not: the image entity is `image/jpeg`).
 
 Trigger (`photo_export.finished_on_dock`): `state` (§5.2) is `charging`, `charging_completed` or `drying`, `on_dock`, no `task_open`, not `washing` or `washing_paused`, and the robot online, held for 60 s. 2.1, 3.2 and 4.7 must be cached, and they and 2.2, 4.1, 4.17, 4.25 (when cached) updated after the last robot connect (`robot.connected_at`): a cache from before a reconnect never counts; a pass runs once after start and again after any other state was seen.
 

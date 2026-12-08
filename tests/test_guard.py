@@ -149,9 +149,15 @@ def test_r2_issued_clip_allowed_once(guard):
         guard.check("action", upload("/data/log/ai_record/lv1700000000000.h264"), INTERNAL)
 
 
-def test_r2_issued_photo_allowed(guard):
-    guard.issue("/data/fileManage/1700000000.jpg")
-    guard.check("action", upload("/data/fileManage/1700000000.jpg"), INTERNAL)
+def test_r22_album_path_is_never_issued_for_an_empty_pwd(guard, tmp_path):
+    # 0.3.7 issued /data/fileManage/<ts>.jpg with pwd "": that upload deletes the album file (R22)
+    with pytest.raises(ValueError):
+        guard.issue("/data/fileManage/1700000000.jpg")
+    guard.issue_album(["1700000000.jpg"])
+    for origin in ORIGINS:
+        with pytest.raises(Denied):
+            guard.check("action", upload("/data/fileManage/1700000000.jpg", obj="album_" + "0" * 32 + ".jpg"), origin)
+    assert ledger_text(tmp_path) == "" and not (tmp_path / "album_requests.jsonl").exists()
 
 
 @pytest.mark.parametrize("path", ["/data/config/region", "/tmp/x.h264", "/data/log/ai_record/../x.h264",
@@ -1224,3 +1230,349 @@ def test_r21_album_storage_and_list_only(guard):
         denied(guard, "get_file_data", params, DEBUG, "R21")
     denied(guard, "delete_file_data", {"fileinfo": "[]"}, INTERNAL, "R1")  # delete stays closed
     assert guard_mod.TOP_LEVEL == {"get_file_data"}
+
+
+# R22 album export: keep-original copies of conf.json and listed files only, never an empty pwd there
+
+ALBUM_PWD = "Ab3" * 6  # 18 letters and digits
+INDEX = "/data/fileManage/conf.json"
+SHOT = "/data/fileManage/20261207101500123.jpg"
+_objects = iter(range(10 ** 6))
+
+
+def aobj(ext="jpg"):
+    return f"album_{next(_objects):032x}.{ext}"
+
+
+@pytest.fixture
+def aguard(tmp_path, clock):
+    store = Store(tmp_path)
+    store.album_enabled, store.firmware = True, lambda: "4.3.9_test"
+    store.prove_pwd()  # the canary passed (photos.py)
+    return Guard(store, clock=clock, wall=clock)
+
+
+def album_log(tmp_path):
+    p = tmp_path / "album_requests.jsonl"
+    return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+
+def test_r22_index_allowed_internal_and_logged_without_pwd(aguard, tmp_path):
+    obj = aobj("json")
+    out = aguard.check("action", upload(INDEX, obj, ALBUM_PWD), INTERNAL)
+    assert json.loads(out["in"][0]["value"]) == {"name": INDEX, "object": obj, "pwd": ALBUM_PWD}
+    assert album_log(tmp_path) == [{"t": 1000.0, "name": INDEX, "object": obj}]
+    assert ALBUM_PWD not in (tmp_path / "album_requests.jsonl").read_text()
+    assert ledger_text(tmp_path) == ""  # the robot keeps the file: no R3 line
+
+
+def test_r22_index_once_per_ten_minutes(aguard, clock):
+    aguard.check("action", upload(INDEX, aobj("json"), ALBUM_PWD), INTERNAL)
+    clock.now += 599
+    from mova_local.guard import Throttled
+    with pytest.raises(Throttled):
+        aguard.check("action", upload(INDEX, aobj("json"), ALBUM_PWD), INTERNAL)
+    clock.now += 2
+    aguard.check("action", upload(INDEX, aobj("json"), ALBUM_PWD), INTERNAL)
+
+
+def test_r22_file_needs_the_last_index_and_three_tries_a_day(aguard, clock, tmp_path):
+    from mova_local.guard import Throttled
+    denied(aguard, "action", upload(SHOT, aobj(), ALBUM_PWD), INTERNAL, "R22")  # not listed yet
+    assert aguard.issue_album(["20261207101500123.jpg", "../x.jpg", "a.png", "a" * 65 + ".jpg", 7, "p_1.gif"]) == {
+        SHOT, "/data/fileManage/p_1.gif"}
+    for _ in range(3):
+        aguard.check("action", upload(SHOT, aobj(), ALBUM_PWD), INTERNAL)
+    with pytest.raises(Throttled):
+        aguard.check("action", upload(SHOT, aobj(), ALBUM_PWD), INTERNAL)
+    aguard.check("action", upload("/data/fileManage/p_1.gif", aobj("gif"), ALBUM_PWD), INTERNAL)  # per file
+    clock.now += 86401
+    aguard.check("action", upload(SHOT, aobj(), ALBUM_PWD), INTERNAL)
+    aguard.issue_album(["p_1.gif"])  # a newer index without it
+    denied(aguard, "action", upload(SHOT, aobj(), ALBUM_PWD), INTERNAL, "R22")
+    assert len(album_log(tmp_path)) == 5
+
+
+def test_r22_clock_set_back_counts_as_recent(aguard, clock):
+    from mova_local.guard import Throttled
+    aguard.check("action", upload(INDEX, aobj("json"), ALBUM_PWD), INTERNAL)
+    clock.now -= 5000
+    with pytest.raises(Throttled):
+        aguard.check("action", upload(INDEX, aobj("json"), ALBUM_PWD), INTERNAL)
+
+
+@pytest.mark.parametrize("origin", ORIGINS)
+@pytest.mark.parametrize("name", [INDEX, SHOT, "/data//fileManage/conf.json", "/data/fileManage/../config/region",
+                                  "data/fileManage/conf.json", SHOT + "\n", "/data/fileManage/", "/tmp/fileManage/x",
+                                  "/data/fileManage/sub/1.jpg"])
+def test_r22_empty_pwd_on_any_album_name_is_denied(aguard, tmp_path, origin, name):
+    aguard.issue_album(["20261207101500123.jpg"])
+    with pytest.raises(Denied):
+        aguard.check("action", upload(name, aobj(), ""), origin)
+    with pytest.raises(Denied):
+        aguard.check("action", upload(name, "x.jpg", ""), origin)
+    assert ledger_text(tmp_path) == "" and album_log(tmp_path) == []
+
+
+@pytest.mark.parametrize("pwd", ["A" * 15, "A" * 33, "abcdefgh ijklmnop", "abcdefgh'ijklmnop", "$(reboot)abcdefgh",
+                                 "abcdefghijklmnop\n", "abcdéfghijklmnop", 1234567890123456, None])
+def test_r22_pwd_shape(aguard, tmp_path, pwd):
+    with pytest.raises(Denied):
+        aguard.check("action", upload(INDEX, aobj("json"), pwd), INTERNAL)
+    assert album_log(tmp_path) == []
+
+
+@pytest.mark.parametrize("origin", [RELAY, DEBUG])
+def test_r22_album_requests_are_internal_only(aguard, tmp_path, origin):
+    aguard.issue_album(["20261207101500123.jpg"])
+    for name, ext in ((INDEX, "json"), (SHOT, "jpg")):
+        denied(aguard, "action", upload(name, aobj(ext), ALBUM_PWD), origin, "R22")
+    assert album_log(tmp_path) == []
+
+
+def test_r22_object_must_be_fresh_and_match(aguard, tmp_path):
+    aguard.issue_album(["20261207101500123.jpg"])
+    obj = aobj()
+    aguard.check("action", upload(SHOT, obj, ALBUM_PWD), INTERNAL)
+    with pytest.raises(Denied) as e:
+        aguard.check("action", upload(SHOT, obj, ALBUM_PWD), INTERNAL)  # the robot ignores a repeat for 86000 s
+    assert type(e.value) is Denied
+    for bad in ("x.jpg", "album_XYZ.jpg", aobj("gif"), aobj("json"), "album_" + "0" * 31 + ".jpg"):
+        denied(aguard, "action", upload(SHOT, bad, ALBUM_PWD), INTERNAL, "R22")
+    denied(aguard, "action", upload(INDEX, aobj("jpg"), ALBUM_PWD), INTERNAL, "R22")
+    assert len(album_log(tmp_path)) == 1
+
+
+def test_r22_log_unavailable_fails_closed(aguard, tmp_path):
+    (tmp_path / "album_requests.jsonl").mkdir()
+    denied(aguard, "action", upload(INDEX, aobj("json"), ALBUM_PWD), INTERNAL, "R22")
+
+
+def test_r22_a_torn_last_log_line_is_cut_off(aguard, tmp_path, clock):
+    good = '{"t": 1.0, "name": "/data/fileManage/x.jpg", "object": "o1"}\n'
+    (tmp_path / "album_requests.jsonl").write_text(good + '{"t": 1000.0, "name": "/data/fileManage/conf.json", "obj')
+    aguard.check("action", upload(INDEX, aobj("json"), ALBUM_PWD), INTERNAL)
+    lines = (tmp_path / "album_requests.jsonl").read_text().splitlines()
+    assert lines[0] == good.strip() and len(lines) == 2 and json.loads(lines[1])["name"] == INDEX
+    clock.now += 601
+    aguard.check("action", upload(INDEX, aobj("json"), ALBUM_PWD), INTERNAL)  # still well formed after the cut
+    assert len(album_log(tmp_path)) == 3
+
+
+@pytest.mark.parametrize("garbled", ['{"t": 1.0, "name": "/data/fileManage/x.jpg", "obj\n',  # torn, then more
+                                     'not json\n', '[]\n', '{"t": "1", "name": "a", "object": "b"}\n', '\n',
+                                     '\xff\n'])
+def test_r22_a_garbled_log_line_denies_every_album_request(aguard, tmp_path, garbled):
+    after = '{"t": 2.0, "name": "/data/fileManage/y.jpg", "object": "o2"}\n'
+    raw = b"\xff\n" if garbled == "\xff\n" else garbled.encode()
+    (tmp_path / "album_requests.jsonl").write_bytes(raw + after.encode())
+    before = (tmp_path / "album_requests.jsonl").read_bytes()
+    denied(aguard, "action", upload(INDEX, aobj("json"), ALBUM_PWD), INTERNAL, "R22")
+    assert (tmp_path / "album_requests.jsonl").read_bytes() == before  # nothing cut, nothing added
+
+
+def test_r22_other_paths_keep_the_empty_pwd_rule(aguard, tmp_path):
+    aguard.issue("/data/log/ai_record/clip_1.h264")
+    denied(aguard, "action", upload("/data/log/ai_record/clip_1.h264", aobj(), ALBUM_PWD), INTERNAL, "R2")
+    for origin in (RELAY, DEBUG):  # a pwd on a photo is internal only
+        denied(aguard, "action", upload(PHOTO, aobj(), ALBUM_PWD), origin, "R2")
+    aguard.check("action", upload(PHOTO), RELAY)
+    assert ledger_text(tmp_path).strip() == PHOTO and album_log(tmp_path) == []
+
+
+@pytest.mark.parametrize("pwd", ["A" * 15, "A" * 33, "abcdefgh ijklmnop", "abcdefgh'ijklmnop", "$(reboot)abcdefgh"])
+def test_r22_photo_pwd_shape(aguard, tmp_path, pwd):
+    denied(aguard, "action", upload(PHOTO, "aiimg_1.jpg", pwd), INTERNAL, "R2")
+    assert ledger_text(tmp_path) == ""
+
+
+def test_r22_a_photo_may_carry_a_pwd_once_ever(aguard, tmp_path):
+    out = aguard.check("action", upload(PHOTO, "aiimg_1.jpg", ALBUM_PWD), INTERNAL)
+    assert json.loads(out["in"][0]["value"])["pwd"] == ALBUM_PWD
+    assert ledger_text(tmp_path).strip() == PHOTO and ALBUM_PWD not in ledger_text(tmp_path)  # R3 still holds
+    denied(aguard, "action", upload(PHOTO, "aiimg_1.jpg", ALBUM_PWD), INTERNAL, "R3")
+    denied(aguard, "action", upload(PHOTO, "aiimg_1.jpg"), INTERNAL, "R3")
+
+
+def test_r22_nothing_album_related_passes_before_the_canary_or_while_halted(tmp_path, clock):
+    store = Store(tmp_path)
+    store.firmware = lambda: "4.3.9_test"
+    g = Guard(store, clock=clock, wall=clock)
+    g.issue_album(["20261207101500123.jpg"])
+    requests = (upload(INDEX, aobj("json"), ALBUM_PWD), upload(SHOT, aobj(), ALBUM_PWD), key_exchange())
+    store.prove_pwd()
+    for params in requests:  # album_export off or album_iv empty
+        denied(g, "action", params, INTERNAL, "R22")
+    store.album_enabled = True
+    (tmp_path / "pwd_proven").unlink()
+    for params in requests:
+        denied(g, "action", params, INTERNAL, "R22")
+    g.check("action", upload(PHOTO, "aiimg_1.jpg", ALBUM_PWD), INTERNAL)  # the canary itself goes
+    store.prove_pwd()
+    store.firmware = lambda: "4.4.0"  # proven on another firmware: not proven
+    for params in requests:
+        denied(g, "action", params, INTERNAL, "R22")
+    store.firmware = lambda: "4.3.9_test"
+    store.halt_album("test")
+    for params in requests:
+        denied(g, "action", params, INTERNAL, "R22")
+    (tmp_path / "album_halted").unlink()
+    (tmp_path / "album_export.json").write_text("{")  # a state that does not parse counts as halted
+    for params in requests:
+        denied(g, "action", params, INTERNAL, "R22")
+    (tmp_path / "album_export.json").write_text("{}")
+    g.check("action", requests[0], INTERNAL)
+    assert album_log(tmp_path)[0]["name"] == INDEX and not (tmp_path / "album_key_requests.jsonl").exists()
+
+
+PUB = base64.b64encode(b"\x30" + bytes(300)).decode()
+
+
+def key_exchange(value=PUB, piid=5, extra=()):
+    return {"did": DID, "siid": 14, "aiid": 1, "in": [{"piid": piid, "value": value}, *extra]}
+
+
+def test_r22_key_exchange_once_a_day_three_times_in_all(aguard, clock, tmp_path):
+    aguard.check("action", key_exchange(), INTERNAL)
+    for dt in (1, 86398, -5000):  # within a day, and a clock set back
+        clock.now += dt
+        denied(aguard, "action", key_exchange(), INTERNAL, "R22")
+        clock.now -= dt
+    for _ in range(2):
+        clock.now += 86401
+        aguard.check("action", key_exchange(), INTERNAL)
+    clock.now += 10 * 86400
+    denied(aguard, "action", key_exchange(), INTERNAL, "R22")  # 3 in all
+    assert len((tmp_path / "album_key_requests.jsonl").read_text().splitlines()) == 3
+    (tmp_path / "album_key_requests.jsonl").unlink()  # by hand
+    aguard.check("action", key_exchange(), INTERNAL)
+    (tmp_path / "album_key_requests.jsonl").write_text("garbage\n")
+    clock.now += 10 * 86400
+    denied(aguard, "action", key_exchange(), INTERNAL, "R22")  # fails closed
+
+
+def test_r22_key_exchange_internal_only_exact_shape(aguard):
+    assert aguard.check("action", key_exchange(), INTERNAL)["in"] == [{"piid": 5, "value": PUB}]
+    for origin in (RELAY, DEBUG):
+        denied(aguard, "action", key_exchange(), origin, "R22")
+    pem = "-----BEGIN PUBLIC KEY-----\n" + PUB + "\n-----END PUBLIC KEY-----\n"
+    for params in (key_exchange(piid=4), key_exchange(extra=[{"piid": 5, "value": PUB}]), key_exchange(value=pem),
+                   key_exchange(value=PUB[:100]), key_exchange(value=base64.b64encode(b"\x31" + bytes(300)).decode()),
+                   key_exchange(value=PUB[:-4] + "!!!!"), key_exchange(value=1),
+                   {"did": DID, "siid": 14, "aiid": 1, "in": []}, {"did": DID, "siid": 14, "aiid": 1}):
+        denied(aguard, "action", params, INTERNAL, "R22")
+
+
+# R22 photo canary: before pwd_proven, only the album file a Take photo made, once ever, one canary in flight
+
+TAKEN = "/data/image/upload/20261208071009207.jpg"  # the live reply path (08/12 07:10)
+CANARY = "/data/fileManage/20261208071009207.jpg"
+
+
+@pytest.fixture
+def cguard(tmp_path, clock):
+    store = Store(tmp_path)
+    store.album_enabled, store.firmware = True, lambda: "4.3.9_test"  # not proven
+    return Guard(store, clock=clock, wall=clock)
+
+
+def test_r22_photo_canary_issued_only_from_an_exact_take_photo_path(cguard, tmp_path):
+    for bad in ("/data/image/upload/1765101234567.jpg", TAKEN + "x", "x" + TAKEN, "/data/fileManage/conf.json",
+                CANARY, "/data/image/upload/2026120807100920a.jpg", "/data/image/upload/../20261208071009207.jpg",
+                None, 7):
+        with pytest.raises(ValueError):
+            cguard.issue_photo_canary(bad)
+    assert not (tmp_path / "photo_canary.json").exists()
+    assert cguard.issue_photo_canary(TAKEN) == CANARY
+    rec = json.loads((tmp_path / "photo_canary.json").read_text())
+    assert rec == {"name": CANARY, "fw": "4.3.9_test", "t": 1000.0, "sent": None, "result": None}
+
+
+def test_r22_photo_canary_is_the_only_album_request_before_the_proof(cguard, tmp_path):
+    cguard.issue_photo_canary(TAKEN)
+    cguard.issue_album(["20261207101500123.jpg"])
+    for params in (upload(INDEX, aobj("json"), ALBUM_PWD), upload(SHOT, aobj(), ALBUM_PWD), key_exchange(),
+                   upload("/data/fileManage/20261208071009208.jpg", aobj(), ALBUM_PWD)):  # not issued
+        denied(cguard, "action", params, INTERNAL, "R22")
+    for origin in (RELAY, DEBUG):
+        denied(cguard, "action", upload(CANARY, aobj(), ALBUM_PWD), origin, "R22")
+    for pwd in ("", "A" * 15, "A" * 33, "abcdefgh ijklmnop"):
+        denied(cguard, "action", upload(CANARY, aobj(), pwd), INTERNAL, "R22")
+    denied(cguard, "action", upload(CANARY, aobj("gif"), ALBUM_PWD), INTERNAL, "R22")  # object must match
+    assert album_log(tmp_path) == [] and ledger_text(tmp_path) == ""
+    obj = aobj()
+    out = cguard.check("action", upload(CANARY, obj, ALBUM_PWD), INTERNAL)
+    assert out == {"did": DID, "siid": 4, "aiid": 6, "in": [{"piid": 10, "value": json.dumps(
+        {"name": CANARY, "object": obj, "pwd": ALBUM_PWD}, separators=(",", ":"))}]}
+    assert album_log(tmp_path) == [{"t": 1000.0, "name": CANARY, "object": obj}]
+    for params in (upload(INDEX, aobj("json"), ALBUM_PWD), key_exchange()):  # still denied after it was sent
+        denied(cguard, "action", params, INTERNAL, "R22")
+
+
+def test_r22_photo_canary_name_is_requested_once_ever(cguard, tmp_path, clock):
+    cguard.issue_photo_canary(TAKEN)
+    cguard.check("action", upload(CANARY, aobj(), ALBUM_PWD), INTERNAL)
+    clock.now += 10 * 86400
+    with pytest.raises(Denied) as e:
+        cguard.check("action", upload(CANARY, aobj(), ALBUM_PWD), INTERNAL)
+    assert type(e.value) is Denied and "once ever" in str(e.value)
+    store = Store(tmp_path)  # a restart: the album request log still says no
+    store.album_enabled, store.firmware = True, lambda: "4.3.9_test"
+    g = Guard(store, clock=clock, wall=clock)
+    assert g.issue_photo_canary(TAKEN) == CANARY  # nothing outstanding (no pwd recorded here)
+    denied(g, "action", upload(CANARY, aobj(), ALBUM_PWD), INTERNAL, "R22")
+    assert len(album_log(tmp_path)) == 1
+
+
+def test_r22_photo_canary_refused_while_another_canary_is_in_flight(cguard, tmp_path):
+    cguard.issue_photo_canary(TAKEN)
+    cguard.store.upload_pwd_set("aiimg_1.jpg", ALBUM_PWD, "/" + PHOTO[1:])  # an obstacle canary in flight
+    denied(cguard, "action", upload(CANARY, aobj(), ALBUM_PWD), INTERNAL, "R22")
+    cguard.store.upload_pwd_drop("aiimg_1.jpg")
+    earlier = aobj()
+    cguard.store.upload_pwd_set(earlier, ALBUM_PWD, CANARY)  # an earlier request of the canary still in flight
+    denied(cguard, "action", upload(CANARY, aobj(), ALBUM_PWD), INTERNAL, "R22")
+    cguard.store.upload_pwd_drop(earlier)
+    obj = aobj()
+    cguard.store.upload_pwd_set(obj, ALBUM_PWD, CANARY)  # this request's own pwd (recorded before the send)
+    cguard.check("action", upload(CANARY, obj, ALBUM_PWD), INTERNAL)
+    assert album_log(tmp_path)[0]["object"] == obj
+
+
+def test_r22_photo_canary_refused_when_failed_halted_off_or_on_another_firmware(cguard, tmp_path):
+    store = cguard.store
+    cguard.issue_photo_canary(TAKEN)
+    store.firmware = lambda: "4.4.0"
+    denied(cguard, "action", upload(CANARY, aobj(), ALBUM_PWD), INTERNAL, "R22")
+    store.firmware = lambda: "4.3.9_test"
+    store.album_enabled = False
+    denied(cguard, "action", upload(CANARY, aobj(), ALBUM_PWD), INTERNAL, "R22")
+    store.album_enabled = True
+    (tmp_path / "pwd_canary_failed").write_text("x")
+    denied(cguard, "action", upload(CANARY, aobj(), ALBUM_PWD), INTERNAL, "R22")
+    (tmp_path / "pwd_canary_failed").unlink()
+    store.halt_album("test")
+    denied(cguard, "action", upload(CANARY, aobj(), ALBUM_PWD), INTERNAL, "R22")
+    (tmp_path / "album_halted").unlink()
+    (tmp_path / "photo_canary.json").write_text(json.dumps({"name": "/data/fileManage/conf.json", "fw": "4.3.9_test"}))
+    denied(cguard, "action", upload(INDEX, aobj("json"), ALBUM_PWD), INTERNAL, "R22")  # a forged record: ignored
+    assert album_log(tmp_path) == []
+
+
+def test_r22_one_photo_canary_outstanding_at_most(cguard, tmp_path, clock):
+    assert cguard.issue_photo_canary(TAKEN) == CANARY
+    cguard.store.photo_canary_update(sent=1000.0)
+    assert cguard.issue_photo_canary("/data/image/upload/20261208071509000.jpg") is None  # sent, no result yet
+    cguard.store.photo_canary_update(result="not proven: no upload arrived")
+    assert cguard.issue_photo_canary("/data/image/upload/20261208071509000.jpg") == \
+        "/data/fileManage/20261208071509000.jpg"
+    cguard.store.photo_canary_update(sent=1000.0)
+    clock.now += 86401  # a crash mid-wait frees it a day later
+    assert cguard.issue_photo_canary(TAKEN) == CANARY
+
+
+def test_r22_after_the_proof_the_canary_name_needs_the_index_like_any_file(cguard, tmp_path):
+    cguard.issue_photo_canary(TAKEN)
+    cguard.store.prove_pwd()
+    denied(cguard, "action", upload(CANARY, aobj(), ALBUM_PWD), INTERNAL, "R22")  # not listed in a conf.json
+    cguard.check("action", upload(INDEX, aobj("json"), ALBUM_PWD), INTERNAL)

@@ -56,6 +56,10 @@ class Config:
     obstacle_photos: bool = _opt("bool", True)
     photo_export: bool = _opt("bool", False)  # photo_export.py: new photos to a folder and to HA entities
     photo_export_dir: str = _opt("str", "/media/mova/photos")
+    album_export: bool = _opt("bool", False)  # album.py: the robot's album into photo_export_dir/album (R22)
+    # R22: used until the robot reports its own version (it does so only now and then); the album proof is pinned to it
+    robot_firmware: str = _opt("str?", "")
+    album_iv: str = _opt("str?", "", secret=True)  # album.py: the firmware's album IV, hex; supplied by the user (R6)
     map_destructive: bool = _opt("bool", False)  # PHASE2 §B4: class X map edits; off until the restore test (Q1)
     # camera
     camera_pin: str = _opt("str?", "", secret=True)
@@ -118,6 +122,10 @@ def load(path="/data/options.json") -> Config:
     if export_dir is not None and (".." in export_dir.split("/") or not (
             os.path.normpath(export_dir) == "/media" or os.path.normpath(export_dir).startswith("/media/"))):
         errors.append("photo_export_dir: must be /media or a folder under it, without ..")
+    if values.get("robot_firmware") and not re.fullmatch(r"[0-9A-Za-z._-]{1,64}", values["robot_firmware"]):
+        errors.append("robot_firmware: must be empty or a version like 4.3.9_4676")
+    if values.get("album_iv") and not re.fullmatch(r"[0-9a-fA-F]{32}", values["album_iv"]):
+        errors.append("album_iv: must be empty or 32 hex characters")  # never echo the value (R6)
     if errors:
         raise ConfigError("; ".join(errors))
     return Config(**values)

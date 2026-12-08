@@ -95,6 +95,7 @@ class Robot:
         self.providers = tuple(providers)  # their `poll` pairs are read with ENTITY (provider.py)
         self.polled = False  # True once a full read (CORE, EXTRA and, for `all`, ENTITY) has succeeded
         self.firmware = None
+        self.remember_firmware = lambda fw: None  # __main__: persist it, the robot reports it only now and then
         self.otc = {}  # last _otc.info params from the robot (HA-INTEGRATION §3.4)
         self.last_seen = None
         self.connected_at = None  # epoch s of the last robot connect or takeover: the cache may predate it
@@ -282,6 +283,7 @@ class Robot:
         # PROTOCOL §4.4: keep ver, never adopt params.uid (R7).
         if isinstance(params, dict) and isinstance(params.get("ver"), str):
             self.firmware = params["ver"][:64]  # inferred: capped, it is robot data (R5)
+            self.remember_firmware(self.firmware)
         log.info("robot dev_start, firmware %s", self.firmware)
         if rid is None:
             log.warning("dev_start without an id; no reply possible")
@@ -309,11 +311,13 @@ class Robot:
             rid = _msg_id(msg, data)
             if rid is not None:  # observed fw 4.3.9: without an ack the robot resends every event every 30 s
                 self._reply(rid, {"result": "ok"})
-        elif kind == "status" and method == "_otc.info" and isinstance(params, dict) \
-                and isinstance(params.get("params"), dict):
-            self.otc = params["params"]  # PROTOCOL §4.3: firmware at params.params.fw_ver
-            if isinstance(self.otc.get("fw_ver"), str):
-                self.firmware = self.otc["fw_ver"][:64]
+        elif kind == "status" and method == "_otc.info" and isinstance(params, dict):
+            # PROTOCOL §4.3 says params.params.fw_ver; live 07/12 that form never set the firmware, so take either
+            self.otc = params["params"] if isinstance(params.get("params"), dict) else params
+            if isinstance(self.otc.get("fw_ver"), str) and self.otc["fw_ver"][:64] != self.firmware:
+                self.firmware = self.otc["fw_ver"][:64]  # sent only now and then (07/12: once in 15 min, none in 15 after)
+                self.remember_firmware(self.firmware)
+                log.info("robot firmware from _otc.info (keys %s)", sorted(self.otc)[:16])
         else:
             log.debug("robot publish on /%s/ method %.64r", kind, method)
 

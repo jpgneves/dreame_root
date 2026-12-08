@@ -176,10 +176,10 @@ Our client, `python -m mova_local.hub.xnet` [observed; runs against the robot si
 ## 6. Photos (optional feature) [unverified]
 1. Vendor init (aiid 7 piid 11 `{"session"}`), then PIN unlock.
 2. Take photo: aiid 1 piid 5 `{"operType":"takephoto","operation":"start","session":S}`. Returns `/data/image/upload/<ts>.jpg`.
-3. The robot at once moves the photo to `/data/fileManage/<ts>.jpg` and encrypts it (AES-256-CBC). Request the upload with 4/6, name `/data/fileManage/<ts>.jpg`, `pwd ""`, a fresh object name, once.
+3. The robot at once moves the photo to `/data/fileManage/<ts>.jpg` and encrypts it (AES-256-CBC). It is then an album file: fetch it as RULES R22 and `album.py` do (non-empty pwd, the robot keeps it). An empty `pwd` would delete it, and the guard refuses that.
 4. Decrypt:
    - key = UTF-8 of the MD5 hex of the 16-character key from the RSA exchange (action 14/1 piid 5 with a base64 DER RSA-1024 public key; reply OAEP-SHA1);
-   - IV = the vendor resource IV, which Tasshack also uses. Do not put it in our repo; read it at run time from the user's integration install, or make it a config value.
+   - IV = a constant of the robot's firmware. Not in this repository (R6): the user supplies it as the option `album_iv`.
 - The old path `/data/image/upload/<ts>.jpg` answers -2 because the file has already moved.
 
 ## 7. HA side

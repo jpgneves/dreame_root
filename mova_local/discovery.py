@@ -64,7 +64,7 @@ IMAGE_MAX = 1_000_000  # ENTITIES §6.6: bytes; a bigger image is not published 
 # provider.py: what a provider entity may be, and which config keys the seam writes itself
 PROVIDER_COMPONENTS = ("sensor", "binary_sensor", "switch", "select", "number", "text", "button", "camera")
 PHOTO_EVENT = "{base}/event/photo/event"  # photo_export.py: one non-retained message per exported photo
-PHOTO_EVENTS = ("pet", "obstacle")
+PHOTO_EVENTS = ("pet", "obstacle", "album")  # album: album.py
 SUFFIX = re.compile(r"(?!shadow_)[a-z0-9_]{1,64}")
 SEAM_KEYS = {"unique_id", "default_entity_id", "object_id", "device", "platform", "~"}
 
