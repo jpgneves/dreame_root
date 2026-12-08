@@ -299,3 +299,13 @@ def test_send_command_through_the_broker(tls_files, tmp_path):
             assert cmd["params"] == {"did": DID, "siid": 6, "aiid": 1, "in": [
                 {"piid": 2, "value": '{"req_type":1,"frame_type":"I","force_type":1}'}]}
     run(go())
+
+
+def test_stored_topics_keep_a_negative_did(tmp_path):
+    # issue #1: a negative-DID install must still find its old configs, or E11 never clears them
+    from types import SimpleNamespace
+    good = [f"homeassistant/sensor/{discovery.BASE}_-1234567890_battery/config", f"homeassistant/sensor/{discovery.BASE}_1234567890_battery/config"]
+    bad = [f"homeassistant/sensor/{discovery.BASE}_--1_battery/config", f"homeassistant/sensor/{discovery.BASE}_-_battery/config"]
+    (tmp_path / discovery.STORED).write_text(json.dumps(good + bad))
+    me = SimpleNamespace(store=SimpleNamespace(root=tmp_path), cfg=SimpleNamespace(discovery_prefix="homeassistant"))
+    assert discovery.Discovery._stored(me) == good

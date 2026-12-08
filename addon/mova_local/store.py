@@ -32,7 +32,7 @@ EVENTS_CAP = 2000
 
 # Object names are data from the robot: strict charset first, then resolve() (R5).
 _OBJECT_CHARS = re.compile(r"[A-Za-z0-9._/-]+")
-_DID = re.compile(r"[0-9]+")
+_DID = re.compile(r"-?[0-9]+")  # a DID can be negative (issue #1)
 
 log = logging.getLogger(__name__)
 

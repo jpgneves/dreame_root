@@ -293,10 +293,14 @@ def test_h3_non_scalar_values_denied(guard, value):
         guard.check("action", {"did": DID, "siid": 7, "aiid": 1, "in": [{"piid": 1, "value": value}]}, RELAY)
 
 
-@pytest.mark.parametrize("did", [1000000001, "unknown", "", "10/1"])
+@pytest.mark.parametrize("did", [1000000001, "unknown", "", "10/1", "-", "--1", "1-2"])
 def test_h3_did_must_be_decimal_string(guard, did):
     with pytest.raises(Denied):
         guard.check("action", {"did": did, "siid": 7, "aiid": 1, "in": []}, RELAY)
+
+
+def test_h3_negative_did_allowed(guard):
+    guard.check("action", {"did": "-1234567890", "siid": 7, "aiid": 1, "in": []}, RELAY)  # issue #1
 
 
 # M4: id ranges

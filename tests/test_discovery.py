@@ -192,6 +192,17 @@ def test_old_did_configs_are_cleared_first(tls_files, tmp_path):
     run(go())
 
 
+def test_old_negative_did_configs_are_cleared(tls_files, tmp_path):
+    (tmp_path / "discovery_did").write_text("-2000000002")  # issue #1
+    old = all_configs("-2000000002")
+
+    async def go():
+        async with ha_ctx(tls_files, tmp_path) as (ha, (app, c, aport, bport)):
+            await ha.until(lambda: {SENSOR_CFG, BUTTON_CFG} <= set(ha.retained))
+            assert {p.topic for p in ha.pubs if p.payload == b""} == old
+    run(go())
+
+
 def test_reconnect_publishes_again(tls_files, tmp_path):
     async def go():
         async with ha_ctx(tls_files, tmp_path) as (ha, (app, c, aport, bport)):

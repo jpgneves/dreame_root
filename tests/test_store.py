@@ -247,7 +247,12 @@ def test_did_persisted(store, tmp_path):
     assert Store(tmp_path).did() == DID
 
 
-@pytest.mark.parametrize("bad", ["unknown", "", "12/3", "1#"])
+def test_negative_did_persisted(store, tmp_path):
+    store.set_did("-1234567890")  # issue #1
+    assert Store(tmp_path).did() == "-1234567890"
+
+
+@pytest.mark.parametrize("bad", ["unknown", "", "12/3", "1#", "-", "--1", "1-2"])
 def test_r7_did_rejects_placeholder_and_junk(store, bad):
     with pytest.raises(ValueError):
         store.set_did(bad)

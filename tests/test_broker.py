@@ -135,6 +135,22 @@ def test_did_learned_once_from_connect(tls_files):
     run(go())
 
 
+def test_negative_did_learned_and_accepted(tls_files):
+    # issue #1: some robots connect as device_-<digits>
+    async def go():
+        learned = []
+        async with running(tls_files, broker=Broker(None, learn_did=learned.append)) as (b, port):
+            for junk in ("device_-", "device_--1", "device_-1a", "device_1-2"):
+                bad = await Client.open(port, junk)
+                assert bad.connack.return_code == 5
+            assert b.did is None and learned == []
+            robot = await Client.open(port, "device_-1234567890")
+            assert robot.connack.return_code == 0 and b.did == "-1234567890" and learned == ["-1234567890"]
+            other = await Client.open(port, "device_1234567890")  # same digits, other sign: another robot
+            assert other.connack.return_code == 5 and b.did == "-1234567890"
+    run(go())
+
+
 def test_takeover_keeps_robot_online(tls_files):
     async def go():
         async with running(tls_files) as (b, port):

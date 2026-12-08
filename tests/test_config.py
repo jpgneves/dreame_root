@@ -86,7 +86,7 @@ def test_hub_passthrough_bad(tmp_path, value):
     {"broker_port": True}, {"broker_port": "19974"}, {"broker_port": 0}, {"api_port": 70000},
     {"synthetic_iframe": "true"}, {"obstacle_photos": 1},
     {"discovery_set": "everything"}, {"log_level": "trace"},
-    {"device_id": "unknown"}, {"device_id": 1000000001}, {"device_id": "10/1"},
+    {"device_id": "unknown"}, {"device_id": 1000000001}, {"device_id": "10/1"}, {"device_id": "-"}, {"device_id": "1-2"},
     {"region": "e/u"}, {"device_model": "a+b"}, {"device_uid": "#"},
     {"camera_pin": 1234}, {"device_name": ""}, {"advertise_host": 5},
     {"integration_api": "false"}, {"hub": 1}, {"camera_pin_change": "true"}, {"camera_pin_remove": 1}, {"dns": "yes"}, {"dns": False}, {"hub_passthrough": 5},
@@ -122,3 +122,7 @@ def test_r11_null_optional_reads_as_empty(tmp_path):
 
 def test_unknown_keys_ignored(tmp_path):
     assert load(write(tmp_path, {**REQUIRED, "future_option": 1})).region == "eu"
+
+
+def test_negative_device_id(tmp_path):
+    assert load(write(tmp_path, {**REQUIRED, "device_id": "-1234567890"})).device_id == "-1234567890"  # issue #1

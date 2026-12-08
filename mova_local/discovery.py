@@ -626,7 +626,7 @@ class Discovery:
         """§3.1: if the DID changed, empty the old retained configs before publishing new ones."""
         file = self.store.root / DID_FILE
         old = file.read_text().strip() if file.exists() else ""
-        if old and old != did and old.isdigit():
+        if old and old != did and re.fullmatch(r"-?[0-9]{1,20}", old):
             for topic in self.configs(old):
                 conn.publish(topic, b"")
             log.info("discovery configs of the previous device id cleared")
@@ -640,7 +640,7 @@ class Discovery:
             log.warning("stored discovery topic list unreadable; nothing cleared")
             return []
         prefix = re.escape(self.cfg.discovery_prefix)
-        pattern = re.compile(rf"{prefix}/[a-z_]{{1,32}}/{BASE}_[0-9]{{1,20}}_[a-z0-9_]{{1,64}}/config")
+        pattern = re.compile(rf"{prefix}/[a-z_]{{1,32}}/{BASE}_-?[0-9]{{1,20}}_[a-z0-9_]{{1,64}}/config")
         return [t for t in topics if isinstance(t, str) and pattern.fullmatch(t)] if isinstance(topics, list) else []
 
     async def _all_mode(self, did, stored):

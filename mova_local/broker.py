@@ -20,7 +20,7 @@ KEEPALIVE_FACTOR = 1.5  # MQTT 3.1.1 §3.1.2.10
 CONNECT_TIMEOUT = 10.0  # inferred: seconds a fresh socket may take to send CONNECT
 HANDSHAKE_TIMEOUT = 10.0  # inferred: seconds for the TLS handshake after the TCP accept
 MAX_PEERS = 64  # per-peer counters kept; later peers are added up under "other" (a LAN scan cannot grow it)
-_DID = re.compile(r"[0-9]{1,20}")
+_DID = re.compile(r"-?[0-9]{1,20}")  # some robots have a negative DID: client id device_-<digits> (issue #1)
 # CONNACK return codes
 _BAD_PROTOCOL, _BAD_ID, _NOT_AUTHORISED = 1, 2, 5
 

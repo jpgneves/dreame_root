@@ -87,7 +87,7 @@ KEY_EXCHANGE, KEY_PIID = (14, 1), 5
 PUBLIC_KEY = re.compile(r"[A-Za-z0-9+/]{200,2000}={0,2}")
 OBJECT = re.compile(r"(?!\.)[A-Za-z0-9_.-]{1,128}")
 ISSUE_TTL = 120.0  # seconds an issued clip/photo name stays valid
-DID = re.compile(r"[0-9]{1,20}")
+DID = re.compile(r"-?[0-9]{1,20}")  # a DID can be negative (issue #1)
 TX_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 TX_SECRET_MIN = 16  # decoded bytes
 
