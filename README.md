@@ -4,8 +4,8 @@
 
 # MOVA Local for Home Assistant
 
-**Run a MOVA robot vacuum from Home Assistant with its internet blocked.**<br>
-Stock firmware, no root, no vendor account in the loop.
+**Your MOVA robot vacuum in Home Assistant, fully local.**<br>
+No MOVA cloud, no internet connection needed, zero vendor servers at runtime. Stock firmware, no root.
 
 [![Add-on version](https://img.shields.io/badge/dynamic/yaml?url=https%3A%2F%2Fraw.githubusercontent.com%2FJustAnotherPU%2Fmova-local-ha%2Fmain%2Faddon%2Fconfig.yaml&query=%24.version&label=add-on&color=41BDF5)](CHANGELOG.md)
 [![Home Assistant add-on](https://img.shields.io/badge/Home%20Assistant-add--on-41BDF5?logo=homeassistant&logoColor=white)](#install)
@@ -59,13 +59,13 @@ flowchart LR
     R["MOVA robot<br>stock firmware"] -- "MQTT over TLS<br>map and photo uploads<br>video" --> A["MOVA Local add-on"]
     A -- "MQTT discovery" --> HA["Home Assistant"]
     HA -- "commands" --> A
-    R -. "blocked by your router" .-> C["MOVA cloud"]
+    R -. "never contacted" .-> C["MOVA cloud"]
 ```
 
 1. Local DNS (yours, or the add-on's built-in server) points the robot's cloud hostnames at your Home Assistant host.
 2. The robot opens its usual MQTT connection to the add-on, which answers the way the vendor servers would.
 3. The add-on publishes the robot to Home Assistant over MQTT discovery and turns entity changes into robot commands.
-4. Your router blocks the robot's internet access.
+4. The robot runs with no internet at all. A router rule keeps it that way.
 
 The protocol notes are in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
@@ -102,7 +102,7 @@ You need:
 
 1. A certificate chain and key the robot accepts (see above).
 2. Local DNS overrides for the robot's cloud names, or the add-on's own DNS server (option `dns`).
-3. The robot's internet access blocked in your router.
+3. A router rule that keeps the robot off the internet (real-time video needs it).
 4. Home Assistant OS or Supervised, and an MQTT broker. With `mqtt_host` empty the add-on asks the Supervisor for the Mosquitto broker add-on.
 
 Step-by-step setup, DNS names and options: [addon/README.md](addon/README.md).
