@@ -1,0 +1,17 @@
+# Home Assistant package for talk and listen in live video (docs/EXTRAS.md §6.8, add-on 0.3.10 or later).
+# Put it in /config/packages/ (with `homeassistant: packages: !include_dir_named packages`), then restart
+# Home Assistant or reload "RESTful commands". 127.0.0.1 is right when the add-on runs on the host network.
+rest_command:
+  mova_listen:
+    url: http://127.0.0.1:8099/api/listen
+    method: post
+    content_type: application/json
+    payload: '{"on": {{ "true" if on else "false" }}}'
+    timeout: 30
+  mova_talk:
+    url: http://127.0.0.1:8099/api/talk
+    method: post
+    content_type: application/json
+    payload: '{"audio": {{ audio | string | tojson }}, "mime": {{ mime | string | tojson }}}'
+    # Home Assistant is believed to render at most 256 KiB here (not measured): the card sends recordings of 180 kB at most
+    timeout: 60  # the add-on answers when the robot has played the recording (15 s at most) or after 50 s

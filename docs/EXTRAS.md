@@ -39,7 +39,7 @@ None of these is siid 99. The guard needs no change (§2.4).
 ## 2. Security
 
 ### 2.1 New HTTP endpoints on the web port
-Endpoints: `/api/extras/*`, `/api/say`, `/api/assistant`.
+Endpoints: `/api/extras/*`, `/api/say`, `/api/assistant`, `/api/talk`, `/api/listen`.
 - POST only. Any other method returns 405 with `Allow: POST` [inferred].
 - `Content-Type` must be `application/json`, else 415 (same check as `/api/command`) [inferred]. The HA consumers already send it [observed].
 - Body size: the existing httpd limit applies; an oversize body gets 413 as httpd answers today [inferred].
@@ -422,7 +422,7 @@ Number `<P>_video_fill_light` (40..100 %) and switch `<P>_video_fill_light_auto`
 ### 6.3 Viewer and intercom on the robot
 The robot plays talk audio, and opens its microphone, only while intercom is on inside a monitor session [observed].
 
-1. Refuse with 409 if a real-time viewer is already open, or near-live clips are running. Sharing a session with a live viewer stays off until open questions 5 and 6 are tested live [inferred].
+1. Refuse with 409 if a real-time viewer is already open, or near-live clips are running. Say and the assistant never share a session with a live viewer; talk and listen (§6.8) are the calls that do [inferred].
 2. Open a viewer through the existing camera viewer counting: PIN unlock, monitor start, keep-alive every 20 s [observed]. One viewer covers the whole request; for the assistant it stays open from listening through speaking, and the keep-alive holds the session during STT and the agent [inferred].
 3. Intercom start: 10001/1 piid 1 `{"operType":"intercom","operation":"start","need_record_sound":<bool>,"session":S}` [observed].
    - `need_record_sound` is `true` to listen and `false` to speak.
@@ -506,6 +506,43 @@ Changes a known camera PIN to a new one (report camera.md; PLAN3 §2). Live-test
 - After a restart with a pending change, it is settled at the first PIN verify.
 - No PIN or PIN hash appears in logs, errors or answers. `GET /api/setup/status` carries `camera: {wired, pin_state, pin_pending, pin_change, pin_change_blocked}`.
 
+### 6.8 Talk and listen in live video (`POST /api/talk`, `POST /api/listen`)
+For the dashboard's Drive tab: hear the robot and speak through it while its live video is open. Built from the vendor app's code and run against a fake robot and hub, then run on the robot on 08/12 (0.3.11, [TESTED.md](TESTED.md)); details not marked otherwise are [inferred].
+
+What the vendor app does (movahome-plugin r2582a, `analysis/mods/`):
+- It has no separate "listen" switch. Its one audio button (`src_page_video_BaseMainPage.js:1157-1209`, `operateAudio`) starts the phone's talk channel and then calls `Monitor.startVoice` with `{"need_record_sound": <capability RECORD_SOUND>}` (`:1264-1348`), inside the monitor session the live video already holds. Switching it off calls `Monitor.stopVoice` (`:1169`). So one intercom per session carries both directions.
+- `startVoice` and `stopVoice` are action 10001 aiid 2 piid 2 (`main_models_Monitor.js:217-241`). This add-on sends intercom as aiid 1 piid 1 (§6.3), which is the form that works on the test robot (say, live 04/12); it is kept.
+- The app refuses audio during dust collection and mop washing, and pauses a running clean first (`BaseMainPage.js:1183-1204`). Not mirrored here: say and the assistant do not do it either.
+- Its photo button during live video saves a frame from the player on the phone (`BaseMainPage.js:2745-2783`, `snapShot`); `Monitor.takePhoto` has no caller. The dashboard does the same: it saves a frame from its own video element. Home Assistant's `camera.snapshot` is no use here: it opens a second pull of the stream, and that timed out after 10 s (live 08/12).
+
+Rules for both endpoints:
+- Gate and errors as §2.1 and §3.1. 404 when real-time video is not configured.
+- They work only inside a monitor session that a real-time viewer already holds, and never start one: without a viewer, or while say or the assistant holds the camera, the answer is 409 and no robot call is sent. The check runs under the camera's viewer lock (`open_viewer(join=True)`).
+- While its intercom is on, each holds one viewer count of its own, so monitor end cannot overtake intercom end when the video closes first.
+- One talk or listen change at a time; a second request waits.
+
+`POST /api/listen` `{"on": bool}`:
+- `on: true`: intercom start with `need_record_sound: true` in the open session. The intercom stays on. A refused or unanswered start sends intercom end and releases the count; 502 or the robot-error answer.
+- `on: false`: intercom end, then the count is released. Off while already off is 200.
+- Listening ends by itself when only its own viewer count has been left for 10 s (checked every 2 s; Home Assistant's stream may drop and pull again, and the session survives that) and after 600 s, so a closed browser tab leaves neither the microphone on nor the camera running. Shutdown ends it before the camera stops.
+- Response: `{"ok": true, "listening": bool}`.
+
+`POST /api/talk` `{"audio": "<base64>", "mime": "audio/mp4" | "audio/webm" | "audio/ogg"}`:
+- `audio`: 1 to 1,000,000 base64 characters, strictly decoded, else 400. `mime`: parameters after `;` are ignored; it only selects one of three fixed ffmpeg input formats, else 400.
+- ffmpeg reads stdin with that format forced and `-protocol_whitelist pipe`, at most 15 s, and writes the FLV of §6.4 step 3. A body that is not such a recording (a playlist, for example) fails there → 400; it opens no file and no URL (tested with the real ffmpeg). Under 1000 bytes of FLV counts as no sound → 400. MP4 must be fragmented, as a browser's MediaRecorder writes it: ffmpeg cannot seek on stdin, and a 15 s MP4 with its index at the end gave an empty FLV (measured with the local ffmpeg).
+- While listening is on: `POST <HUB>/talk` only, inside the open intercom, as the vendor app. Otherwise: intercom start with `need_record_sound: false`, `POST <HUB>/talk`, intercom end (the order of §6.4 steps 4 to 6, minus the viewer).
+- Total 50 s, then intercom end and 504. The consumer's `rest_command` timeout is 60 s. Home Assistant renders a `rest_command` payload of at most 256 KiB [inferred, not measured], so the dashboard records at 32 kb/s and sends at most 180 kB.
+- Response: `{"ok": <hub 200>, "status", "hub", "listening": bool}`; a hub status other than 200 → 502.
+- Logs carry byte counts, the format and timings, never the audio. Audio stays in memory.
+
+Home Assistant side: the package [ha/mova_drive_audio.yaml](ha/mova_drive_audio.yaml) (`rest_command.mova_listen`, `rest_command.mova_talk`).
+
+Live results, 08/12 (0.3.10): listen works (microphone sound in the playing video when on, silence when off, video undisturbed by intercom start and end). Talk failed with and without listening: hub 502, `sent=0 fails=0` after 10 s, which fits the talk client's own connection getting no answer to its voice request (10 s is its wait for the status). Every second pull of the stream stalled as well. So the robot seems to answer one xp2p connection at a time [inferred].
+
+Since 0.3.11 the hub sends talk on the video's connection while `/live.flv` streams (VIDEO §5.6, `xnet live`): `POST <HUB>/talk` is unchanged for the caller, and its result line becomes `sent=N fails=M status=C`. With no video running the hub opens a connection as before, so say and the assistant work as they did.
+
+Live checks, 08/12 with 0.3.11: (a) talk with listen off: `hub 200`, `sent` above 0, `status=200`, and the robot was heard; (b) talk with listen on: also `hub 200` and `status=200`, so `_live_talk` keeps the listening intercom open; (c) the video kept playing through both.
+
 ## 7. Robot Wi-Fi
 Not ported (§10). The add-on never sends `wifi.info` with `get_ap`, so it never asks the robot for its saved networks and their passwords. The guard keeps allowing `wifi.info` with empty params only. No payload scrubber is built; §2.5 (never log payload values) still applies [inferred].
 
@@ -548,8 +585,8 @@ Not ported (§10). The add-on never sends `wifi.info` with `get_ap`, so it never
 2. Resolved [observed 05/12, fw 4.3.9]: outcome A. Writing one entry to 8.2 merges by id; a second create kept the first entry, and enable and delete kept the others. `WRITE_FORM` stays `single`.
 3. What `dos` in the I-frame tail means (used as the `MopAgain` value, default 1). Unit of `multime`.
 4. How the hub's `POST /talk` sends audio to the robot (the xp2p library's talk path). The in-repo hub and wrapper do not do it.
-5. Can two FLV pulls run at once (a live viewer while the assistant listens)? Until tested, say and assistant refuse while a viewer is open.
-6. Does intercom end disturb a live viewer that shares the session? Same rule until tested.
+5. Can two FLV pulls run at once (a live viewer while the assistant listens)? Until tested, say and assistant refuse while a viewer is open. Live 08/12: a second pull stalled, and a talk client next to a pull sent nothing [so, inferred: one connection at a time]; §6.8 and VIDEO §5.6 (`xnet live`) keep everything on one connection.
+6. Does intercom end disturb a live viewer that shares the session? Same rule until tested. §6.8 shares the session as the vendor app does; its live checks on 08/12 showed the video going on through listen on, talk and listen off.
 7. Is 27.8 pushed when mop again starts, or must it be polled? The dashboard's 25 s check depends on it.
 8. What 7.3 values mean during a voice-pack install.
 

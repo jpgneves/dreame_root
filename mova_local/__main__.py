@@ -462,7 +462,7 @@ async def start(cfg, root, host=None):
                            cfg.upload_http_port, destructive_enabled=cfg.map_destructive)
     providers = [
         tasks.Tasks(),
-        station.Station(robot),  # before settings: on a shared suffix the first provider wins (provider.py)
+        station.Station(robot, store),  # before settings: on a shared suffix the first provider wins (provider.py)
         settings.Settings(),
         app_gallery := gallery.Gallery(store, forward.saved_map_file, cfg.obstacle_photos),
         rooms.Rooms(store, sel, functools.partial(rooms.selected_model, forward.saved_map_file)),  # nsm: map id, /9

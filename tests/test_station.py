@@ -389,3 +389,53 @@ def test_self_clean_error_ack_writes_zero_only_on_an_error():
         assert robot.sent == [("set_properties", [{"siid": 28, "piid": 32, "value": 0}])]
         await ctx.commands.stop()
     run(go())
+
+
+def test_maintenance_skips_a_part_this_model_never_counted(tmp_path):
+    """Issue #3: a P10 Pro Ultra reports the wheel counters as 0 % and 0 h without tracking the wheel."""
+    from mova_local.store import Store
+    store = Store(tmp_path)
+    base = {(9, 2): 80, (9, 1): 200}  # main brush fine
+    robot = FakeRobot({**base, (30, 2): 0, (30, 1): 0})
+    provider = Station(robot, store)
+    ctx = Context(robot, [provider])
+    assert provider.states(ctx)["maintenance"] == ("OFF", {"items": []}, True)  # only ever 0/0: not tracked
+
+    robot = FakeRobot({**base, (30, 2): 0, (30, 1): 3})  # 0 % but hours left: a counted part, due
+    provider = Station(robot, store)
+    assert provider.states(Context(robot, [provider]))["maintenance"] == ("ON", {"items": ["wheel"]}, True)
+
+    robot = FakeRobot({**base, (30, 2): 0, (30, 1): 0})  # after a restart, the wheel was once above 0: 0/0 is due
+    provider = Station(robot, Store(tmp_path))
+    assert provider.states(Context(robot, [provider]))["maintenance"] == ("ON", {"items": ["wheel"]}, True)
+
+
+def test_maintenance_without_a_store_remembers_in_memory():
+    robot = FakeRobot({(30, 2): 40, (30, 1): 50})
+    provider = Station(robot)
+    ctx = Context(robot, [provider])
+    assert provider.states(ctx)["maintenance"] == ("OFF", {"items": []}, True)
+    robot.cache.update({(30, 2): (0, 0), (30, 1): (0, 0)})
+    assert provider.states(ctx)["maintenance"] == ("ON", {"items": ["wheel"]}, True)
+
+
+def test_a_failed_save_of_tracked_parts_is_retried(tmp_path, caplog):
+    from mova_local.store import Store
+    store, calls = Store(tmp_path), []
+    real = store.remember_tracked_parts
+
+    def flaky(parts):
+        calls.append(set(parts))
+        if len(calls) == 1:
+            raise OSError("disk full")
+        real(parts)
+    store.remember_tracked_parts = flaky
+    robot = FakeRobot({(30, 2): 40, (30, 1): 50})
+    provider = Station(robot, store)
+    ctx = Context(robot, [provider])
+    assert provider.states(ctx)["maintenance"] == ("OFF", {"items": []}, True)  # the write failed, states still come
+    assert "tracked parts not saved" in caplog.text
+    provider.states(ctx)  # tried again
+    assert Store(tmp_path).tracked_parts() == {"wheel"} and len(calls) == 2
+    provider.states(ctx)  # nothing new: no write
+    assert len(calls) == 2

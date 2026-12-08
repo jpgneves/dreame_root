@@ -242,6 +242,7 @@ def test_lan_peer_is_denied_everything(monkeypatch):
         try:
             for method, path in (("GET", "/api/state"), ("GET", "/api/p/x"), ("POST", "/api/command"),
                                  ("GET", "/api/live/x"), ("POST", "/api/extras/x"), ("POST", "/api/say"),
+                                 ("POST", "/api/talk"), ("POST", "/api/listen"),
                                  ("GET", "/debug/mapprobe"), ("GET", "/nothing")):
                 assert (await call(server, method, path, b"{}", JSON))[0] == 403, path
             assert ran == []
@@ -254,6 +255,7 @@ def test_lan_peer_is_denied_everything(monkeypatch):
     {("GET", "/api/state"): (echo, "ha")}, {("POST", "/api/command"): (echo, "ingress")},
     {("GET", "/api/live/x"): (echo, "ha")}, {("POST", "/api/extras/x"): (echo, "ha")},
     {("POST", "/api/say"): (echo, "ha")}, {("POST", "/api/assistant"): (echo, "ha")},
+    {("POST", "/api/talk"): (echo, "ha")}, {("POST", "/api/listen"): (echo, "ha")},
     {("GET", "/debug/mapprobe"): (echo, "ha")}, {("GET", "/api/hassio_ingress/x"): (echo, "ha")},
     {("GET", "/api/p/x"): (echo, "admin")}, {("DELETE", "/api/p/x"): (echo, "ha")},
     {("GET", "api/p/x"): (echo, "ha")}, {("GET", "/api/p/x?y=1"): (echo, "ha")},

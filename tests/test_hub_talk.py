@@ -308,3 +308,90 @@ def test_talk_with_our_own_client(tmp_path, monkeypatch):
             d.close()
             udp[0].close()
     run(go())
+
+
+# --- talk while /live.flv streams: through the puller's own connection ---
+
+def fake_live_puller(tmp_path, monkeypatch, answer):
+    """Stands in for `python -m mova_local.hub.xnet live`: FLV bytes on stdout, then one stderr line per talk job
+    read from stdin (answer: Python source for what to do with each job)."""
+    from mova_local.hub import flv as flvmod
+    script, log = tmp_path / "live-puller", tmp_path / "live.log"
+    script.write_text(
+        f"#!{sys.executable}\nimport json, os, signal, sys, time\n"
+        f"log = {str(log)!r}\n"
+        "def note(**kw):\n    open(log, 'a').write(json.dumps(kw) + '\\n')\n"
+        "signal.signal(signal.SIGTERM, lambda *_: (note(term=True), os._exit(0)))\n"
+        "note(argv=sys.argv[1:])\n"
+        "print('[event] ready', file=sys.stderr, flush=True)\n"
+        "sys.stdout.buffer.write(b'FLV\\x01\\x05' + b'v' * 5000); sys.stdout.flush()\n"
+        "import threading\n"
+        "def video():\n"
+        "    while True:\n        time.sleep(0.05); sys.stdout.buffer.write(b'v' * 5000); sys.stdout.flush()\n"
+        "threading.Thread(target=video, daemon=True).start()\n"
+        "while True:\n"
+        "    head = sys.stdin.buffer.read(4)\n"
+        "    if len(head) < 4:\n        time.sleep(30)\n"
+        "    job = sys.stdin.buffer.read(int.from_bytes(head, 'big'))\n"
+        "    note(job=job.hex())\n" + "".join(f"    {line}\n" for line in answer.splitlines()))
+    script.chmod(0o755)
+    real = flvmod.puller
+    monkeypatch.setattr(flvmod, "puller", lambda cfg, info, port: [str(script), *real(cfg, info, port)[4:]])
+    return log
+
+
+async def live_get(port):
+    r, w = await asyncio.open_connection("127.0.0.1", port)
+    w.write(b"GET /live.flv HTTP/1.1\r\nHost: hub\r\nConnection: close\r\n\r\n")
+    head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 10)
+    assert head.split(b" ")[1] == b"200"
+    return r, w
+
+
+def test_talk_rides_the_live_pullers_connection_and_falls_back_after_it(tmp_path, monkeypatch, capfdbinary):
+    live = fake_live_puller(tmp_path, monkeypatch, "print('talk sent=3 fails=0 status=200', file=sys.stderr, flush=True)")
+    alone = fake_talker(tmp_path, monkeypatch, "print('sent=3 fails=0', file=sys.stderr)\n")
+    flv = fake_flv()
+
+    async def go():
+        srv, port = await serve()
+        try:
+            r, w = await live_get(port)
+            assert await post(port, "/talk", flv) == (200, {"ok": True, "result": "sent=3 fails=0 status=200"})
+            assert await post(port, "/talk", flv) == (200, {"ok": True, "result": "sent=3 fails=0 status=200"})
+            assert (await post(port, "/talk_live", flv, {"Transfer-Encoding": "chunked"}))[0] == 409
+            assert not alone.exists()  # no second connection to the robot while the video runs
+            w.close()  # the viewer leaves
+            for _ in range(300):
+                if any("term" in e for e in entries(live)):
+                    break
+                await asyncio.sleep(0.02)
+            assert await post(port, "/talk", flv) == (200, {"ok": True, "result": "sent=3 fails=0"})
+        finally:
+            await httpd.stop(srv)
+    run(go())
+    jobs = [bytes.fromhex(e["job"]) for e in entries(live) if "job" in e]
+    assert jobs == [flv, flv] and entries(live)[0]["argv"][0] == INFO
+    assert len([e for e in entries(alone) if "argv" in e]) == 1
+    assert b"[event] ready" in capfdbinary.readouterr().err  # the puller's own log lines still reach the log
+
+
+@pytest.mark.parametrize("answer,result", [
+    ("print('talk sent=0 fails=0 status=0', file=sys.stderr, flush=True)", "sent=0 fails=0 status=0"),
+    ("print('talk sent=2 fails=1 status=200', file=sys.stderr, flush=True)", "sent=2 fails=1 status=200"),
+    ("os._exit(1)", "the video connection ended"),
+])
+def test_live_talk_failures_are_502(tmp_path, monkeypatch, answer, result):
+    fake_live_puller(tmp_path, monkeypatch, answer)
+    alone = fake_talker(tmp_path, monkeypatch, "print('sent=3 fails=0', file=sys.stderr)\n")
+
+    async def go():
+        srv, port = await serve()
+        try:
+            r, w = await live_get(port)
+            assert await post(port, "/talk", fake_flv()) == (502, {"ok": False, "result": result})
+            w.close()
+        finally:
+            await httpd.stop(srv)
+    run(go())
+    assert not alone.exists()

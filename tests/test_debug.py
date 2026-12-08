@@ -214,8 +214,9 @@ def test_web_module_cannot_publish_by_itself():
     assert src.count("camera.") == 1 and "camera.handle(req.method, path[len(LIVE):])" in src
     # extras get only the name under /api/extras/ and the gated JSON object (EXTRAS §2.1)
     assert src.count("extras.") == 1 and "extras.handle(path[len(EXTRAS):], body)" in src
-    # say gets only the gated JSON object of /api/say and /api/assistant (EXTRAS §6.4, §6.5)
-    assert src.count("say.") == 2 and "_gated(req, say.handle)" in src and "_gated(req, say.assistant)" in src
+    # say gets only the gated JSON object of /api/say, /api/assistant, /api/talk and /api/listen (EXTRAS §6.4, §6.5, §6.8)
+    assert src.count("say.") == 4 and all(f"_gated(req, say.{name})" in src
+                                          for name in ("handle", "assistant", "talk", "listen"))
 
 
 def test_command_needs_json_content_type(tls_files, tmp_path, checks):

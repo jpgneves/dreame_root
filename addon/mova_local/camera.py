@@ -648,8 +648,9 @@ class Camera:
 
     # real time (VIDEO §5.7)
 
-    async def open_viewer(self, exclusive=False):
-        """Count one viewer, starting the monitor for the first. Returns the session. exclusive: refuse to share."""
+    async def open_viewer(self, exclusive=False, join=False):
+        """Count one viewer, starting the monitor for the first. Returns the session. exclusive: refuse to share.
+        join: only join the monitor a viewer already holds, never start one (EXTRAS §6.8)."""
         async with self._rt_lock:
             if self.running:
                 raise Busy("near-live clips are running")
@@ -657,6 +658,8 @@ class Camera:
                 raise Busy("real-time video is open")
             if self._exclusive:
                 raise Busy("an audio operation is using the camera")
+            if join and not self.viewers:
+                raise Busy("real-time video is not open")
             if self._changing:
                 raise Busy("a camera PIN change is in progress")
             self.viewers += 1

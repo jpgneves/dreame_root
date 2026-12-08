@@ -8,6 +8,8 @@ statuses and timings. Audio stays in memory (§6.5 privacy).
 """
 import array
 import asyncio
+import base64
+import binascii
 import io
 import json
 import logging
@@ -50,6 +52,16 @@ RECORD_SLACK = 15.0  # the hub GET gets seconds + this in total
 WAV_MIN = 1000
 CONVERSATION_TTL = 300.0
 ASSISTANT_TOTAL = 170.0  # §6.6: the consumer gives up at 180 s
+# §6.8: talk and listen inside the live viewer's session
+TALK_FORMATS = {"audio/mp4": "mp4", "audio/webm": "webm", "audio/ogg": "ogg"}  # MediaRecorder containers -> ffmpeg -f
+TALK_B64_MAX = 1_000_000  # characters; the whole JSON body stays under httpd.JSON_BODY_MAX
+TALK_SECONDS = 15  # ffmpeg reads at most this much of the recording
+TALK_FLV_MAX = 200_000  # bytes; 15 s of 48 kb/s AAC is about 95 kB. -t cuts by timestamps, which a crafted file can squeeze
+TALK_FLV_MIN = 1000  # bytes; less is a header with no sound (ffmpeg exits 0 on an MP4 whose index is at the end)
+TALK_TOTAL = 50.0  # the consumer's rest_command gives up at 60 s
+LISTEN_MAX = 600.0  # the microphone closes by itself after this long
+LISTEN_POLL = 2.0
+LISTEN_GRACE = 10.0  # alone this long before the microphone closes: HA's stream may drop and pull again
 ERRORS = (OSError, ValueError, IndexError, EOFError, asyncio.LimitOverrunError)  # TimeoutError is an OSError
 
 
@@ -168,6 +180,9 @@ class Say:
         self._conversation = None  # (conversation_id, monotonic time of the answer that carried it)
         self._task = None  # the task running the current say or assistant, for stop()
         self._closing = None  # the last intercom end + viewer close, for stop()
+        self._live = asyncio.Lock()  # §6.8: one talk or listen change at a time
+        self._mic = None  # §6.8: session of the intercom held open for listening; it holds one viewer count
+        self._watch = None
 
     async def handle(self, body):
         """(status, body, headers) for POST /api/say. Robot-call errors propagate to web.robot_error."""
@@ -323,12 +338,138 @@ class Say:
             await asyncio.wait([task])
         if self._closing is not None:
             await asyncio.wait([self._closing])
+        async with self._live:
+            await self._mic_off()  # waits for its own intercom end and viewer close
 
     async def _close(self, ending):
         """Viewer close (§6.3 step 6), after the last intercom end has been answered."""
         if ending:
             await ending[0]
         await self.camera.close_viewer()
+
+    # POST /api/talk and /api/listen (§6.8): inside the monitor session a real-time viewer already holds
+
+    async def talk(self, body):
+        """(status, body, headers) for POST /api/talk: one browser recording to the robot's speaker."""
+        if not (self.camera.rt_url and self.camera.pin):
+            return 404, {"ok": False, "error": "real-time video not configured"}, {}
+        if set(body) != {"audio", "mime"} or not all(isinstance(v, str) for v in body.values()):
+            return 400, {"ok": False, "error": "body keys: audio (base64) and mime, both text"}, {}
+        fmt = TALK_FORMATS.get(body["mime"].split(";")[0].strip().lower())  # the mime only picks from a fixed list
+        if fmt is None:
+            return 400, {"ok": False, "error": "mime: audio/mp4, audio/webm or audio/ogg"}, {}
+        if not 1 <= len(body["audio"]) <= TALK_B64_MAX:
+            return 400, {"ok": False, "error": f"audio: 1 to {TALK_B64_MAX} base64 characters"}, {}
+        try:
+            audio = base64.b64decode(body["audio"], validate=True)
+        except (binascii.Error, ValueError):
+            return 400, {"ok": False, "error": "audio: not base64"}, {}
+        if not self.camera.viewers:  # before any work; _join decides under the camera's lock
+            return 409, {"ok": False, "error": "real-time video is not open"}, {}
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(TALK_TOTAL):
+                try:  # a forced format and pipe-only input: a playlist sent as "audio" opens no file or URL
+                    flv = await _ffmpeg(audio, "-c:a", "aac", "-b:a", "48k", "-f", "flv",
+                                        before=("-protocol_whitelist", "pipe", "-f", fmt, "-t", str(TALK_SECONDS)))
+                    if len(flv) < TALK_FLV_MIN:
+                        raise ClipFailed(f"no sound in it, {len(flv)} bytes out")
+                    if len(flv) > TALK_FLV_MAX:
+                        raise ClipFailed(f"longer than {TALK_SECONDS} s, {len(flv)} bytes out")
+                except ClipFailed as e:
+                    log.info("talk: recording refused (%d bytes, %s): %s", len(audio), fmt, e)
+                    return 400, {"ok": False, "error": "audio: not a playable recording"}, {}
+                except OSError as e:
+                    log.warning("talk: ffmpeg failed: %s", type(e).__name__)
+                    return 500, {"ok": False, "error": "audio conversion failed"}, {}
+                async with self._live:
+                    prev, self._task = self._task, asyncio.current_task()  # a say may hold _task: Say.stop() must still find it
+                    try:
+                        status, hub = await self._live_talk(flv)
+                    finally:
+                        self._task = prev
+        except Failed as e:
+            return *e.args, {}
+        except TimeoutError:
+            return 504, {"ok": False, "error": "talk took too long or the robot did not answer"}, {}
+        log.info("talk: audio %d bytes (%s), flv %d bytes, hub %d %.80r, listening %s, %.1f s", len(audio), fmt,
+                 len(flv), status, hub, self._mic is not None, time.monotonic() - started)  # hub: its sent/fails counters
+        return (200 if status == 200 else 502), {"ok": status == 200, "status": status, "hub": hub,
+                                                 "listening": self._mic is not None}, {}
+
+    async def _live_talk(self, flv):
+        """One intercom per session, as the vendor app (§6.8): while listening, the open intercom carries the talk;
+        otherwise intercom start (need_record_sound false, as say), hub /talk, intercom end."""
+        if self._mic is not None:
+            return await self._post_talk(flv)
+        session = await self._join()
+        ending = []
+        try:
+            return await self._intercom(session, False, ending, lambda: self._post_talk(flv))
+        finally:
+            await self._shielded_close(ending)
+
+    async def listen(self, body):
+        """(status, body, headers) for POST /api/listen {"on": bool}: the robot's microphone into the live stream."""
+        if not (self.camera.rt_url and self.camera.pin):
+            return 404, {"ok": False, "error": "real-time video not configured"}, {}
+        if set(body) != {"on"} or not isinstance(body["on"], bool):
+            return 400, {"ok": False, "error": "body: on, true or false"}, {}
+        try:
+            async with self._live:
+                await (self._mic_on() if body["on"] else self._mic_off())
+        except Failed as e:
+            return *e.args, {}
+        log.info("listen: %s", "on" if self._mic is not None else "off")
+        return 200, {"ok": True, "listening": self._mic is not None}, {}
+
+    async def _join(self):
+        """One more count on the viewer that is already open: monitor end waits for our intercom end."""
+        try:
+            return await self.camera.open_viewer(join=True)
+        except Busy as e:
+            raise _fail(409, str(e)) from None
+
+    async def _mic_on(self):
+        if self._mic is not None:
+            return
+        session = await self._join()
+        try:
+            result = await self.camera.intercom(session, "start", need_record_sound=True)
+            if camera._code(result) != 0:
+                raise _fail(502, "intercom start refused")
+        except BaseException:  # refused, timed out or cancelled: the robot may have started anyway
+            await self._shielded_close([asyncio.ensure_future(self._intercom_end(session))])
+            raise
+        self._mic = session
+        self._watch = asyncio.ensure_future(self._watchdog())
+
+    async def _mic_off(self):
+        session, self._mic = self._mic, None
+        if session is None:
+            return
+        if self._watch is not asyncio.current_task():
+            self._watch.cancel()
+        self._watch = None
+        await self._shielded_close([asyncio.ensure_future(self._intercom_end(session))])
+
+    async def _watchdog(self):
+        """Listening ends by itself once only its own viewer count has been left for LISTEN_GRACE, or after
+        LISTEN_MAX: a closed browser tab never leaves the robot's microphone on or the camera running."""
+        loop = asyncio.get_running_loop()
+        deadline, alone = loop.time() + LISTEN_MAX, None
+        while loop.time() < deadline:
+            if self.camera.viewers > 1:
+                alone = None
+            elif alone is None:
+                alone = loop.time()
+            elif loop.time() - alone >= LISTEN_GRACE:
+                break
+            await asyncio.sleep(LISTEN_POLL)
+        async with self._live:
+            if self._watch is asyncio.current_task():
+                log.info("listen: off (the video closed, or %d s passed)", LISTEN_MAX)
+                await self._mic_off()
 
     # POST /api/assistant (§6.5)
 

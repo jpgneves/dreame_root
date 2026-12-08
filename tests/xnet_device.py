@@ -17,6 +17,7 @@ class Device(asyncio.DatagramProtocol):
         self.rx = self.tx = None
         self.frames, self.voice, self.requests = wire.Frames(), bytearray(), []
         self.voice_sid, self.dechunk = None, wire.Dechunk()
+        self.heads, self.closes = [], []  # (stream id, request line) of every request; streams the client closed
         self.closed = asyncio.get_running_loop().create_future()
         self.dropped = 0
 
@@ -82,13 +83,16 @@ class Device(asyncio.DatagramProtocol):
             if kind == wire.HEAD:
                 line = payload.split(b"\r\n")[0].decode("latin1")
                 self.requests.append(payload.decode("latin1"))
+                self.heads.append((sid, line.split("?")[0]))
                 self.tx.write(wire.frame(sid, wire.HEAD, OK_HEAD))
                 if line.startswith("GET /ipc.p2p.com/ipc.flv"):
                     asyncio.get_running_loop().create_task(self._stream(sid))
                 elif line.startswith("POST /ipc.p2p.com/voice"):
-                    self.voice_sid = sid
+                    self.voice_sid, self.dechunk = sid, wire.Dechunk()
             elif kind == wire.BODY and sid == self.voice_sid:
                 self.voice += self.dechunk.feed(payload)
+            elif kind == wire.STREAM_CLOSE:
+                self.closes.append(sid)
 
     async def _stream(self, sid):
         for i in range(0, len(self.flv), self.piece):

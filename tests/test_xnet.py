@@ -262,3 +262,53 @@ def test_talk_from_stdin_stops_on_sigterm_while_idle(lan_loopback):
     rc, errs, voice = asyncio.run(with_device(run))
     assert rc == 0 and "sent=5 fails=0" in errs
     assert voice == flv[13:]
+
+
+def test_live_carries_talk_jobs_on_the_pulls_connection(lan_loopback):
+    """`live`: video and talk in one session, as Tencent's client does it (seen 08/12: a voice request per talk on
+    the next stream id, +2 each, ended by a stream close frame, while the FLV stream goes on)."""
+    flv = fake_flv(n_audio=6)
+
+    async def run(d, agent):
+        p = await spawn("live", d.info, agent, stdin=asyncio.subprocess.PIPE)
+        await asyncio.wait_for(p.stdout.readexactly(20000), 10)  # video flows
+        seen = [0]
+
+        async def video():
+            while piece := await p.stdout.read(65536):
+                seen[0] += len(piece)
+        reader = asyncio.ensure_future(video())
+        results = []
+        for _ in range(2):
+            p.stdin.write(len(flv).to_bytes(4, "big") + flv)
+            await p.stdin.drain()
+            while not (line := await asyncio.wait_for(p.stderr.readline(), 15)).startswith(b"talk "):
+                assert line, "the client ended"
+            results.append(line.decode().strip())
+        before = seen[0]
+        await asyncio.sleep(0.3)
+        after = seen[0]
+        p.send_signal(signal.SIGTERM)
+        await asyncio.wait_for(p.wait(), 5)
+        await asyncio.wait_for(d.closed, 2)
+        await reader
+        return p.returncode, results, after - before, d
+
+    rc, results, video_after, d = asyncio.run(with_device(run, flv=fake_flv(body=1000), endless=True))
+    assert rc == 0 and results == ["talk sent=6 fails=0 status=200"] * 2
+    assert d.heads == [(3, "POST /ipc.p2p.com/keepalive"), (5, "GET /ipc.p2p.com/ipc.flv"),
+                       (7, "POST /ipc.p2p.com/voice"), (9, "POST /ipc.p2p.com/voice")]
+    assert d.closes == [7, 9] and bytes(d.voice) == flv[13:] * 2
+    assert video_after > 0  # the video went on after the talks
+
+
+def test_live_without_stdin_is_a_plain_pull(lan_loopback):
+    async def run(d, agent):
+        p = await spawn("live", d.info, agent)
+        got = await asyncio.wait_for(p.stdout.readexactly(20000), 10)
+        p.send_signal(signal.SIGTERM)
+        await asyncio.wait_for(p.wait(), 5)
+        return p.returncode, got, (await p.stderr.read()).decode()
+
+    rc, got, errs = asyncio.run(with_device(run, flv=fake_flv(body=1000), endless=True))
+    assert rc == 0 and got.startswith(b"FLV") and "reason=signal" in errs and "talk " not in errs

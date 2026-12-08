@@ -1,6 +1,6 @@
 # What was tested on the robot
 
-Version 0.3.8. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
+Version 0.3.12. Tested on one robot: MOVA V50 Ultra (`mova.vacuum.r2582a`), firmware 4.3.9.
 
 ## Versions 0.1.9 and 0.2.0
 
@@ -44,6 +44,11 @@ Tested on the real robot with versions 0.3.0 to 0.3.6 (06/12/2026). Every map ed
 - The "clean and map" mode with multi-floor on: it started and ran for 20 minutes (13 m²), then was stopped. The robot kept the partial map as its working map; selecting the saved map again saved the partial one as a second map, which was then deleted. The first map and its room settings were identical afterwards. A completed run was not done.
 - The five pet sounds: the robot answered each one with code 0.
 - Video fill light: automatic off, a manual level, automatic on again, each read back from the robot.
+
+## Versions 0.3.10 and 0.3.11
+
+- Listen in live video (`/api/listen`, 08/12): the robot's microphone reaches the playing video when switched on, is silent when off, and the video keeps playing across both.
+- Talk in live video (0.3.11, `/api/talk`, 08/12): recordings from Chrome (`audio/webm`) and from Safari on an iPhone (`audio/mp4`) played on the robot's speaker (hub `status=200`, `fails=0`) while the video kept playing, with listen off and with listen on. A microphone in the living room picked up the test phrase as the robot spoke it.
 
 ## Not tested live
 

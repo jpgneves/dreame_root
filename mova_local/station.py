@@ -173,10 +173,24 @@ def fast_mapping(c):  # [T dreame/device.py:9311-9337]
         task == t.TaskStatus.MAP_CLEANING_PAUSED and stopped)
 
 
-def maintenance_items(c):
-    """Parts at or below MAINTENANCE_LEFT percent [T coordinator.py:696-704]."""
-    return [part for part, (_, left, _) in PARTS.items()
-            if (v := ent.num(c, left)) is not None and 0 <= v <= MAINTENANCE_LEFT]
+def counted_parts(c):
+    """Parts whose percent or hours read above 0 now."""
+    return {part for part, (_, left, hours) in PARTS.items() if (ent.num(c, left) or 0) > 0 or (ent.num(c, hours) or 0) > 0}
+
+
+def maintenance_items(c, tracked=None):
+    """Parts at or below MAINTENANCE_LEFT percent [T coordinator.py:696-704]. With `tracked` (parts ever seen above 0),
+    a part reading 0 % and 0 h that was never above 0 is left out: some models report counters they do not keep
+    (issue #3, P10 Pro Ultra wheel). A part already at 0/0 when the add-on is first installed is left out too."""
+    out = []
+    for part, (_, left, hours) in PARTS.items():
+        v = ent.num(c, left)
+        if v is None or not 0 <= v <= MAINTENANCE_LEFT:
+            continue
+        if tracked is not None and v == 0 and not ent.num(c, hours) and part not in tracked:
+            continue
+        out.append(part)
+    return out
 
 
 def _code(result):
@@ -200,8 +214,11 @@ class Station:
     send_commands = {}
     routes = {}
 
-    def __init__(self, robot):
+    def __init__(self, robot, store=None):
         self._robot = robot
+        self._store = store  # keeps the parts ever seen above 0 across restarts (maintenance_items)
+        self._tracked = store.tracked_parts() if store is not None else set()
+        self._saved = set(self._tracked)  # what the store holds; a failed write is tried again next round
         self._pressed = {}  # reset part -> loop time of the last press that went to the robot
         self.commands = {f"button/{s}": self._handler(getattr(self, f"_{s}")) for s in STATION_BUTTONS}
         self.commands.update({f"button/reset_{part}": self._handler(self._reset, part) for part in RESETS})
@@ -272,7 +289,14 @@ class Station:
         out["charging_state"] = (None if status is None else "ON" if status == 1 else "OFF", None, True)
         lds = ent.num(c, (28, 4))
         out["lds_status"] = (None if lds is None else "ON" if lds else "OFF", {"value": lds}, True)
-        items = maintenance_items(c)
+        self._tracked |= counted_parts(c)
+        if self._store is not None and not self._tracked <= self._saved:
+            try:
+                self._store.remember_tracked_parts(self._tracked)
+                self._saved = set(self._tracked)
+            except OSError as e:
+                log.warning("station: tracked parts not saved: %s", type(e).__name__)
+        items = maintenance_items(c, self._tracked)
         out["maintenance"] = ("ON" if items else "OFF", {"items": items}, True)
         return out
 

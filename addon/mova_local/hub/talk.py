@@ -6,15 +6,19 @@ Contract (EXTRAS §6.4, PHASE2 §C5, as the private hub serves it):
   played: 200 {"ok": true, "result": "sent=N fails=M"}, or 502 with ok false; 504 after 180 s.
 - POST /talk_live: chunked body (else 411) piped to `talk -` as it arrives; lock wait 5 s; same answer.
 The client is always a subprocess: it installs its own signal handlers, which must not touch this process.
+
+While /live.flv streams, POST /talk goes to that puller instead (LiveTalk): the robot seems to answer one
+connection at a time [inferred from 08/12: a second client's talk ended with sent=0 after 10 s], so talk rides the
+video's connection, as the vendor SDK does. Same answers; /talk_live is not routed there and gets 409 while video runs.
 """
 import asyncio
 import contextlib
 import os
+import re
 import sys
 import tempfile
 
 from .. import httpd
-from .flv import ROOT, end
 
 TALK_MIN = 14  # inferred (reference): more than the 13-byte FLV header
 TALK_MAX = 4 * 1024 * 1024
@@ -24,6 +28,58 @@ LIVE_WAIT = 5.0  # reference
 TALK_TIMEOUT = 180.0  # reference; the add-on's client waits 200 s
 LIVE_END = 10.0  # reference: after the upload ends, the client gets this long to finish
 RESULT = ("sent=", "not ready", "bad flv")
+LIVE_RESULT = re.compile(r"sent=(\d+) fails=(\d+) status=(\d+)")
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # holds mova_local/
+KILL_AFTER = 5.0  # VIDEO §5.6: terminate, kill after 5 s
+
+
+async def end(proc):
+    if proc.returncode is None:
+        proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), KILL_AFTER)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+
+
+class LiveTalk:
+    """Talk through a running `xnet live` puller: a job is a u32 length and one whole FLV on its stdin, the answer
+    one `talk sent=N fails=M status=C` line on its stderr. Every other stderr line goes on to our stderr."""
+
+    def __init__(self, proc):
+        self.proc, self.reply = proc, None
+        self.reader = asyncio.ensure_future(self._lines())
+
+    async def _lines(self):
+        try:
+            async for line in self.proc.stderr:
+                if line.startswith(b"talk ") and self.reply is not None and not self.reply.done():
+                    self.reply.set_result(line[5:].decode(errors="replace").strip())
+                else:
+                    sys.stderr.buffer.write(line)
+                    sys.stderr.buffer.flush()
+        except (OSError, ValueError):  # ValueError: a line over the reader's limit
+            pass
+        finally:
+            if self.reply is not None and not self.reply.done():
+                self.reply.set_result("")  # the puller ended
+
+    @property
+    def running(self):
+        return self.proc.returncode is None and not self.reader.done()
+
+    async def send(self, data):
+        """The result line of one job ("" when the puller ended first). The caller holds the speaker lock."""
+        # shortcut: a line arriving after its caller gave up would answer the next job; jobs end long before
+        # TALK_TIMEOUT today. Number the jobs if that changes.
+        self.reply = asyncio.get_running_loop().create_future()
+        try:
+            self.proc.stdin.write(len(data).to_bytes(4, "big") + data)
+            await self.proc.stdin.drain()
+        except (OSError, RuntimeError):
+            return ""
+        return await self.reply
 
 
 def talker(cfg, info, agent_port, source):
@@ -46,6 +102,7 @@ class Talk:
     def __init__(self, cfg, broker, agent_port):
         self.cfg, self.broker, self.agent_port = cfg, broker, agent_port
         self.speaker = asyncio.Lock()  # one speaker at a time
+        self.live = None  # the LiveTalk of the puller behind /live.flv while it streams (set by flv.Flv)
 
     async def _take(self, wait):
         try:
@@ -60,6 +117,8 @@ class Talk:
     async def handle(self, req):
         chunked = "chunked" in req.headers.get("transfer-encoding", "").lower()
         if req.path == "/talk_live":
+            if self.live is not None and self.live.running:
+                return 409, {"error": "video is running: use /talk"}, {}
             return await self._live(req) if chunked else (411, {"error": "chunked body expected"}, {})
         length = req.headers.get("content-length", "")
         n = int(length) if length.isdigit() and not chunked else 0
@@ -74,6 +133,15 @@ class Talk:
         if not await self._take(TALK_WAIT):
             return 409, {"error": "speaker busy"}, {}
         try:
+            live = self.live
+            if live is not None and live.running:
+                try:
+                    line = await asyncio.wait_for(live.send(data), TALK_TIMEOUT)
+                except TimeoutError:
+                    return 504, {"error": "talk timeout"}, {}
+                m = LIVE_RESULT.fullmatch(line)
+                ok = bool(m) and int(m[1]) > 0 and m[2] == "0" and m[3] == "200"
+                return (200 if ok else 502), {"ok": ok, "result": line or "the video connection ended"}, {}
             # a file, not stdin: the client paces a file by its tag timestamps. 0600, deleted after playing.
             with tempfile.NamedTemporaryFile(suffix=".flv") as f:
                 f.write(data)

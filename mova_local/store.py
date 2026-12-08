@@ -19,6 +19,8 @@ CANARY_FAILED = "pwd_canary_failed"  # R22: the canary photo came back neither p
 CANARY_PENDING = 86400.0  # s a canary photo request counts as in flight (one at a time)
 # R22 photo canary: the album file a Take photo made ({name, fw, t, sent, result}); written by guard.issue_photo_canary
 PHOTO_CANARY = "photo_canary.json"
+TRACKED_PARTS = "tracked_parts"  # station parts this robot counts (issue #3); one name per line
+_PART = re.compile(r"[a-z][a-z_]{0,40}")
 LAST_FIRMWARE = "last_firmware"  # the robot's last reported firmware, used after a restart until it reports again
 PHOTO_CANARY_NAME = re.compile(r"/data/fileManage/[0-9]{17}\.jpg")
 UPLOAD_PWDS = "secrets/upload_pwds.json"  # object -> pwd of the 4/6 sent with one, until it arrives (0600)
@@ -266,6 +268,19 @@ class Store:
         except (OSError, UnicodeDecodeError):
             return None
         return fw[:64] if fw and "\n" not in fw else None
+
+    def tracked_parts(self):
+        """Station parts ever seen above 0 % or 0 h (station.maintenance_items)."""
+        try:
+            names = (self.root / TRACKED_PARTS).read_text().split()
+        except (OSError, UnicodeDecodeError):
+            return set()
+        return {n for n in names if _PART.fullmatch(n)}
+
+    def remember_tracked_parts(self, parts):
+        new = self.tracked_parts() | {p for p in parts if isinstance(p, str) and _PART.fullmatch(p)}
+        if new != self.tracked_parts():
+            self.write_atomic(TRACKED_PARTS, ("\n".join(sorted(new)) + "\n").encode())
 
     def remember_firmware(self, fw):
         if isinstance(fw, str) and fw and "\n" not in fw and fw != self.last_firmware():

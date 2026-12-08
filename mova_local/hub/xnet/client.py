@@ -241,10 +241,10 @@ def live_request(s, query="action=live&channel=0&quality=standard"):
     return resp
 
 
-def voice_request(s, channel=0):
+def voice_request(s, channel=0, sid=REQUEST_SID):
     resp = Response()
-    s.handlers[REQUEST_SID] = resp
-    s.write_frame(REQUEST_SID, wire.HEAD, s.head("POST", "voice", f"channel={channel}&_crypto=off", s.client))
+    s.handlers[sid] = resp
+    s.write_frame(sid, wire.HEAD, s.head("POST", "voice", f"channel={channel}&_crypto=off", s.client))
     return resp
 
 

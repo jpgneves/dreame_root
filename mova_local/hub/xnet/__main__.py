@@ -2,10 +2,15 @@
 
   python -m mova_local.hub.xnet pull <xp2p_info> <agent_ip> [<PK> <DN>]          FLV on stdout, logs on stderr
   python -m mova_local.hub.xnet talk <xp2p_info> <agent_ip> <file.flv|-> [<PK> <DN>]   prints sent=N fails=M
+  python -m mova_local.hub.xnet live <xp2p_info> <agent_ip> [<PK> <DN>]          pull, plus talk jobs on stdin
 
 <PK> <DN> default to $XNET_PRODUCT_ID / $XNET_DEVICE_NAME (the C wrappers had them compiled in).
 pull stops when stdout closes, on SIGTERM/SIGINT, when the robot ends the stream, or after 15 s without data.
 talk paces a file by its tag timestamps; "-" sends each audio tag from stdin as it arrives.
+live: the robot seems to answer one connection at a time [inferred from 08/12: a talk client next to a running pull
+ended with sent=0 after 10 s, and second pulls stalled], so talk during video rides the pull's connection, as the vendor SDK does: each job on stdin is a u32 length and
+one whole FLV, sent on a stream of its own (ids go up by 2) and ended with a stream close frame; one line
+`talk sent=N fails=M status=C` per job on stderr.
 """
 import asyncio
 import os
@@ -19,6 +24,7 @@ from . import client, wire
 STALL = 15.0  # inferred: give up after 15 s without data
 STATUS_TIMEOUT = 10.0  # inferred
 TAIL = 1.5  # let the tail play before closing
+JOB_MAX = 4 * 1024 * 1024  # a talk job on stdin; the hub's /talk takes no more
 USAGE = __doc__.split("\n\n")[1]
 
 
@@ -61,7 +67,56 @@ async def pipe_writer():
     return asyncio.StreamWriter(transport, proto, None, loop)
 
 
-async def pull(info, agent_ip, pk, dn, out=None):
+async def voice(s, sid, data):
+    """One talk job inside an open session: the voice request on stream sid, each audio tag of the FLV paced by
+    its timestamp, the tail, then the stream close. Always prints its result line."""
+    sent = fails = code = 0
+    try:
+        resp = client.voice_request(s, sid=sid)
+        try:
+            code = await asyncio.wait_for(resp.status, STATUS_TIMEOUT)
+        except TimeoutError:
+            pass
+        if code == 200:
+            t0 = time.monotonic()
+            for kind, ts, tag in tags(data):
+                if kind != 8:  # audio tags only
+                    continue
+                wait = ts / 1000 - (time.monotonic() - t0)
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                if s.closed.done():
+                    fails += 1
+                    continue
+                s.write_frame(sid, wire.BODY, client.chunk(tag))
+                sent += 1
+            await asyncio.sleep(TAIL)
+    finally:
+        s.handlers.pop(sid, None)
+        if not s.closed.done():
+            s.write_frame(sid, wire.STREAM_CLOSE)
+        err(f"talk sent={sent} fails={fails} status={code}")
+
+
+async def talk_jobs(s, loop):
+    q, buf, sid = stdin_chunks(loop), bytearray(), client.REQUEST_SID
+    while True:
+        while len(buf) < 4 or len(buf) < 4 + int.from_bytes(buf[:4], "big"):
+            if len(buf) >= 4 and int.from_bytes(buf[:4], "big") > JOB_MAX:
+                err("talk job too large; no more jobs")
+                return
+            b = await q.get()
+            if not b:
+                return
+            buf += b
+        n = int.from_bytes(buf[:4], "big")
+        data = bytes(buf[4:4 + n])
+        del buf[:4 + n]
+        sid += 2
+        await voice(s, sid, data)
+
+
+async def pull(info, agent_ip, pk, dn, out=None, talk=False):
     stop = stop_on_signals()
     s = await open_session(info, agent_ip, pk, dn)
     if s is None:
@@ -69,10 +124,12 @@ async def pull(info, agent_ip, pk, dn, out=None):
     err("[event] ready")
     pipe = await pipe_writer() if out is None else None
     out = out if out is not None else sys.stdout.buffer
-    last, reason = time.monotonic(), "stalled"
+    last, reason, jobs = time.monotonic(), "stalled", None
     try:
         resp = client.live_request(s)
         err("recv started")
+        if talk:
+            jobs = asyncio.ensure_future(talk_jobs(s, asyncio.get_running_loop()))
         stopper = asyncio.ensure_future(stop.wait())
         while True:
             get = asyncio.ensure_future(resp.body.get())
@@ -105,6 +162,9 @@ async def pull(info, agent_ip, pk, dn, out=None):
             last = time.monotonic()
         stopper.cancel()
     finally:
+        if jobs is not None:
+            jobs.cancel()
+            await asyncio.wait([jobs])  # a job in flight closes its stream and prints its line first
         s.close()
         err(f"end stop={int(reason != 'stalled')} reason={reason} idle={int(time.monotonic() - last)}s")
     return 0
@@ -128,7 +188,10 @@ def stdin_chunks(loop):
 
     def run():
         while True:
-            b = os.read(0, 65536)  # raw fd: a buffered reader's lock would abort exit while a read is pending
+            try:
+                b = os.read(0, 65536)  # raw fd: a buffered reader's lock would abort exit while a read is pending
+            except OSError:
+                b = b""
             try:
                 loop.call_soon_threadsafe(q.put_nowait, b)
             except RuntimeError:  # the loop is gone: we are exiting
@@ -227,8 +290,8 @@ async def talk(info, agent_ip, source, pk, dn):
 
 
 def main(argv):
-    if len(argv) >= 3 and argv[0] == "pull" and len(argv) in (3, 5):
-        return asyncio.run(pull(argv[1], argv[2], *ids(argv[3:])))
+    if len(argv) >= 3 and argv[0] in ("pull", "live") and len(argv) in (3, 5):
+        return asyncio.run(pull(argv[1], argv[2], *ids(argv[3:]), talk=argv[0] == "live"))
     if len(argv) >= 4 and argv[0] == "talk" and len(argv) in (4, 6):
         return asyncio.run(talk(argv[1], argv[2], argv[3], *ids(argv[4:])))
     err(USAGE)

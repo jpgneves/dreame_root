@@ -4,7 +4,7 @@ Handshake (`06 fc`): through the agent a datagram carries dest outer, dest aim, 
 (6-byte port+IPv4 each, flags u16) then `u16 type, u16 len` and TLVs `u16 t, u16 l, value`. The agent drops
 the first address; a direct datagram has the 22-byte header without it.
 Data (0501, 37-byte header), ACK (0502, 58 bytes + run-length map), close (0504). Stream frames ride on the
-ordered data bytes: `u32 stream id, u32 len, u8 type` (1 body, 2 head, 3 end).
+ordered data bytes: `u32 stream id, u32 len, u8 type` (1 body, 2 head, 3 end, 4 stream close).
 """
 import secrets
 import struct
@@ -20,6 +20,7 @@ HDR = struct.Struct(">HHIIIIIIIIB")  # type, len, pid, cid, confirm, round, sent
 ACK_A, ACK_B = struct.Struct(">HHII"), struct.Struct(">IIIIIH")  # around the 3 little-endian doubles
 ACK_LEN = 58
 BODY, HEAD, END = 1, 2, 3
+STREAM_CLOSE = 4  # the SDK ends a voice stream with this frame, no payload (seen from Tencent's client, 08/12)
 FRAME = struct.Struct(">IIB")
 MSS = 1135  # inferred: largest payload the robot sends; ours stays at or under it
 

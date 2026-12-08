@@ -1,6 +1,7 @@
 """Web port (RULES §4): read-only GET /api/state, the guarded debug command POST /api/command, the
 camera endpoints under /api/live/ (VIDEO §4.3), the extras endpoints under /api/extras/ (EXTRAS §3) and
-/api/say and /api/assistant (EXTRAS §6.4, §6.5), and the read-only GET /debug/mapprobe (ENTITIES §11 slice 7).
+/api/say, /api/assistant, /api/talk and /api/listen (EXTRAS §6.4, §6.5, §6.8), and the read-only GET
+/debug/mapprobe (ENTITIES §11 slice 7).
 
 The debug endpoint is handed one command(method, params) callable built on robot.call with the DEBUG
 origin, so every call passes the one guard (R1-R4, R12). This module has no way to publish by itself.
@@ -149,10 +150,13 @@ LIVE = "/api/live/"
 EXTRAS = "/api/extras/"
 SAY = "/api/say"
 ASSISTANT = "/api/assistant"
+TALK = "/api/talk"
+LISTEN = "/api/listen"
 INGRESS_PREFIX = "/api/hassio_ingress/"
 # peer class of every built-in route. /debug/mapprobe is `ha` here and narrows itself to loopback and ingress
 # (its 0.1.9 peers); ingress-only would refuse the loopback test of tests/test_discovery_map.py
-BUILT_IN = {"/api/state": "ha", "/api/command": "ingress", SAY: "ha", ASSISTANT: "ha", "/debug/mapprobe": "ha"}
+BUILT_IN = {"/api/state": "ha", "/api/command": "ingress", SAY: "ha", ASSISTANT: "ha", TALK: "ha", LISTEN: "ha",
+            "/debug/mapprobe": "ha"}
 BUILT_IN_PREFIXES = {LIVE: "ha", EXTRAS: "ha"}
 
 
@@ -246,6 +250,10 @@ async def serve(host, port, state, command=None, camera=None, extras=None, say=N
             return await _gated(req, say.handle)
         if say is not None and path == ASSISTANT:
             return await _gated(req, say.assistant)
+        if say is not None and path == TALK:
+            return await _gated(req, say.talk)
+        if say is not None and path == LISTEN:
+            return await _gated(req, say.listen)
         if command is not None and path == "/api/command":
             if req.method != "POST":
                 return 405, {"error": "method not allowed"}, {"Allow": "POST"}

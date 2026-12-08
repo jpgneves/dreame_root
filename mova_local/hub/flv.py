@@ -1,8 +1,9 @@
 """Hub HTTP (VIDEO §5.6): GET /live.flv runs a puller and streams its stdout; GET /status; POST /talk and
 POST /talk_live go to hub/talk.py when given.
 
-Puller contract: <puller> <xp2p_info> <agent ip:port> <PK> <DN>, FLV on stdout, stops on SIGTERM. The puller is
-our own client (`python -m mova_local.hub.xnet pull`). Always an argument list, never a shell (R5).
+Puller contract: <puller> <xp2p_info> <agent ip:port> <PK> <DN>, FLV on stdout, stops on SIGTERM; talk jobs on
+stdin and their result lines on stderr (talk.LiveTalk). The puller is our own client
+(`python -m mova_local.hub.xnet live`). Always an argument list, never a shell (R5).
 inferred: the source-IP allowlist covers /status as well as /live.flv.
 """
 import asyncio
@@ -12,28 +13,17 @@ import sys
 
 from .. import httpd
 from ..broker import _peer_ip
+from .talk import ROOT, LiveTalk, end
 
 log = logging.getLogger(__name__)
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # holds mova_local/
 
 FIRST_CHUNK = 18.0  # inferred: the puller gives up after 15 s; answer before the add-on's 20 s read timeout
 READ_TIMEOUT = 20.0  # inferred: the puller stops itself after 15 s without data
-KILL_AFTER = 5.0  # §5.6: terminate, kill after 5 s
 
 
 def puller(cfg, info, agent_port):
-    return [sys.executable, "-m", "mova_local.hub.xnet", "pull", info, f"{cfg.stun_ips[0]}:{agent_port}",
+    return [sys.executable, "-m", "mova_local.hub.xnet", "live", info, f"{cfg.stun_ips[0]}:{agent_port}",
             cfg.product_key, cfg.device_name]
-
-
-async def end(proc):
-    if proc.returncode is None:
-        proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), KILL_AFTER)
-        except TimeoutError:
-            proc.kill()
-            await proc.wait()
 
 
 class Flv:
@@ -64,8 +54,10 @@ class Flv:
         if info is None:
             return 503, {"error": "no xp2p info from the robot yet"}, {}
         proc = await asyncio.create_subprocess_exec(*puller(self.cfg, info, self.agent_port),
-                                                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                                                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.PIPE,
                                                     env={"PATH": os.defpath, "PYTHONPATH": ROOT})
+        live = LiveTalk(proc)  # also passes the puller's log lines on
         try:
             first = await asyncio.wait_for(proc.stdout.read(httpd.CHUNK), FIRST_CHUNK)
         except TimeoutError:
@@ -74,11 +66,18 @@ class Flv:
             await end(proc)
             log.warning("the puller gave no data (exit %s)", proc.returncode)
             return 502, {"error": "no video from the robot"}, {}
+        if self.talk is not None:
+            self.talk.live = live  # video flows: talk now rides this connection
+
+        async def close():
+            if self.talk is not None and self.talk.live is live:
+                self.talk.live = None  # before the puller is told to stop: a later talk opens its own connection
+            await end(proc)
 
         async def read():
             try:
                 return await asyncio.wait_for(proc.stdout.read(httpd.CHUNK), READ_TIMEOUT)
             except TimeoutError:
                 return b""
-        return 200, httpd.Stream(read, lambda: end(proc), first), \
+        return 200, httpd.Stream(read, close, first), \
             {"Content-Type": "video/x-flv", "Cache-Control": "no-cache"}

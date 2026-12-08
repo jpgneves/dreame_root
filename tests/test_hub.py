@@ -658,3 +658,51 @@ def test_embedded_start_checks_a_hand_built_config(tmp_path, hub_files, bad, nam
         assert good.status.state == "running"  # positive control: the same build with valid values runs
         await good.stop()
     run(go())
+
+
+def test_talk_during_live_flv_end_to_end_on_one_connection(tmp_path, hub_files, monkeypatch):
+    """The real hub, the real `xnet live` client and the fake device: POST /talk while /live.flv streams goes out
+    on the video's connection (voice on stream 7), and the video goes on."""
+    sys.path.insert(0, str(Path(__file__).parent))
+    from xnet_device import Device
+    monkeypatch.setattr(stun, "LAN", stun.LAN + (ipaddress.ip_network("127.0.0.0/8"),))
+    tags = b""
+    for i in range(4):
+        data = bytes([0xAF, 1]) + bytes([i]) * 20
+        tag = bytes([8]) + len(data).to_bytes(3, "big") + (i * 20).to_bytes(3, "big") + b"\0\0\0\0" + data
+        tags += tag + len(tag).to_bytes(4, "big")
+    talk = b"FLV\x01\x04\0\0\0\x09\0\0\0\0" + tags
+
+    async def go():
+        h = await started(make_cfg(tmp_path, hub_files))
+        agent = h.hub.udp[0].get_extra_info("sockname")[:2]
+        d = await Device.start(agent, PK, DN, flv=b"FLV\x01\x05\0\0\0\x09\0\0\0\0" + bytes(2000), endless=True)
+        try:
+            h.hub.broker.on_publish(f"$thing/up/property/{PK}/{DN}",
+                                    json.dumps({"params": {"_sys_xp2p_info": d.info}}).encode())
+            status, _, r, w = await flv_get(h.flv_port, "/live.flv")
+            assert status == 200
+            seen = [0]
+
+            async def video():
+                while piece := await r.read(65536):
+                    seen[0] += len(piece)
+            reader = asyncio.ensure_future(video())
+            pr, pw = await asyncio.open_connection("127.0.0.1", h.flv_port)
+            pw.write(b"POST /talk HTTP/1.1\r\nHost: hub\r\nConnection: close\r\nContent-Type: video/x-flv\r\n"
+                     + f"Content-Length: {len(talk)}\r\n\r\n".encode() + talk)
+            raw = await asyncio.wait_for(pr.read(), 20)
+            pw.close()
+            assert raw.split(b" ")[1] == b"200"
+            assert json.loads(raw.split(b"\r\n\r\n", 1)[1]) == {"ok": True, "result": "sent=4 fails=0 status=200"}
+            assert [sid for sid, line in d.heads] == [3, 5, 7] and d.heads[2][1] == "POST /ipc.p2p.com/voice"
+            assert bytes(d.voice) == tags and d.closes == [7]
+            before = seen[0]
+            await asyncio.sleep(0.3)
+            assert seen[0] > before  # the video went on after the talk
+            w.close()
+            reader.cancel()
+        finally:
+            d.close()
+            await h.hub.stop()
+    run(go())
