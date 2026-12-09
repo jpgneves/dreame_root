@@ -1,8 +1,8 @@
 # Kept flat (one "key: value" per line, values quoted) so tests/test_addon_packaging.py can read it without a YAML library.
-name: "MOVA Local"
+name: "Dreame Local"
 version: "0.3.12"
 slug: "mova_local"
-description: "Local stand-in for the MOVA cloud: robot MQTT broker, uploads, real-time video hub and a setup page"
+description: "Local stand-in for the Dreame/MOVA cloud: robot MQTT broker, uploads, real-time video hub and a setup page"
 arch:
   - "aarch64"
   - "amd64"
@@ -36,12 +36,14 @@ options:
   tls_key_file: ""
   device_id: ""
   device_uid: ""
-  device_model: "mova.vacuum.r2582a"
+  device_model: "dreame.vacuum.x60"
   region: "eu"
-  device_name: "MOVA V50 Ultra"
+  device_name: "Dreame X60 Ultra"
+  iot_domain: "iot.dreame.tech"
+  mqtt_shards: "1000,10000,90000"
   mac: ""
   device_ip: ""
-  broker_port: 19974
+  broker_port: 19973
   api_port: 13267
   upload_http_port: 19980
   web_port: 8099
@@ -84,6 +86,8 @@ schema:
   device_model: "str"
   region: "str"
   device_name: "str"
+  iot_domain: "str"
+  mqtt_shards: "str"
   mac: "str?"
   device_ip: "str?"
   broker_port: "port"

@@ -214,7 +214,7 @@ class CloudApi:
         name = name.lstrip("/")
         host = req.headers.get("host", "")
         if not _HOST.fullmatch(host):  # inferred: a bad Host header falls back to the integration's API name
-            host = f"{self.cfg.region}.iot.mova-tech.com:{self.cfg.api_port}"
+            host = f"{self.cfg.region}.{self.cfg.iot_domain}:{self.cfg.api_port}"
         t = int(self._clock()) + DOWNLOAD_TTL
         # the URL must already hold a "?": the integration appends &current=<ts> (§3.9)
         return ok(f"https://{host}/files/{name}?Expires={t}&obj={name}")

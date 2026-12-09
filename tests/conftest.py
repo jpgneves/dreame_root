@@ -15,7 +15,7 @@ from mova_local.broker import Broker, tls_context
 
 DID = "1000000001"  # placeholder
 UID = "uid-placeholder-77"  # placeholder for the robot's old account uid
-MODEL = "mova.vacuum.r2582a"
+MODEL = "dreame.vacuum.x60"
 
 
 @pytest.fixture(autouse=True)

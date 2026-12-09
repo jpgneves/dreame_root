@@ -8,6 +8,7 @@ import asyncio
 import itertools
 import json
 import logging
+import re
 import time
 
 from . import entities, queries
@@ -49,6 +50,8 @@ ENTITY = ((4, 1), (4, 6), (4, 17), (4, 18), (4, 26), (4, 40), (4, 41), (4, 45), 
           (28, 47), (30, 1), (30, 2))
 SAFETY_BUSY = 60.0  # ENTITIES §4.1 [inferred]: seconds between safety polls while a task is open or off the dock
 SAFETY_IDLE = 300.0  # docked, no task
+_SAFE_MODEL = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_SAFE_DOMAIN = re.compile(r"[A-Za-z0-9.:_-]{1,96}")
 
 
 
@@ -95,7 +98,10 @@ class Robot:
         self.providers = tuple(providers)  # their `poll` pairs are read with ENTITY (provider.py)
         self.polled = False  # True once a full read (CORE, EXTRA and, for `all`, ENTITY) has succeeded
         self.firmware = None
+        self.model = None
+        self.bind_domain = None
         self.remember_firmware = lambda fw: None  # __main__: persist it, the robot reports it only now and then
+        self.remember_model = lambda model: None
         self.otc = {}  # last _otc.info params from the robot (HA-INTEGRATION §3.4)
         self.last_seen = None
         self.connected_at = None  # epoch s of the last robot connect or takeover: the cache may predate it
@@ -281,10 +287,16 @@ class Robot:
 
     def _dev_start(self, rid, params):
         # PROTOCOL §4.4: keep ver, never adopt params.uid (R7).
-        if isinstance(params, dict) and isinstance(params.get("ver"), str):
-            self.firmware = params["ver"][:64]  # inferred: capped, it is robot data (R5)
-            self.remember_firmware(self.firmware)
-        log.info("robot dev_start, firmware %s", self.firmware)
+        if isinstance(params, dict):
+            if isinstance(params.get("ver"), str):
+                self.firmware = params["ver"][:64]  # inferred: capped, it is robot data (R5)
+                self.remember_firmware(self.firmware)
+            if isinstance(params.get("model"), str) and _SAFE_MODEL.fullmatch(params["model"]):
+                self.model = params["model"]
+                self.remember_model(self.model)
+            if isinstance(params.get("domain"), str) and _SAFE_DOMAIN.fullmatch(params["domain"]):
+                self.bind_domain = params["domain"]
+        log.info("robot dev_start, firmware %s, model %s, domain %s", self.firmware, self.model, self.bind_domain)
         if rid is None:
             log.warning("dev_start without an id; no reply possible")
         else:

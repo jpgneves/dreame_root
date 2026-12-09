@@ -123,9 +123,9 @@ def test_port_permission_denied(monkeypatch):
 
 def test_default_ports_follow_options():
     base = pf.default_ports("192.0.2.10")
-    assert [(p, t) for p, t, _ in base] == [(19974, "tcp"), (19980, "tcp"), (8099, "tcp")]
+    assert [(p, t) for p, t, _ in base] == [(19973, "tcp"), (19980, "tcp"), (8099, "tcp")]
     full = pf.default_ports("192.0.2.10", hub=True, dns=True)
-    assert [(p, t) for p, t, _ in full] == [(19974, "tcp"), (19980, "tcp"), (8099, "tcp"), (8883, "tcp"),
+    assert [(p, t) for p, t, _ in full] == [(19973, "tcp"), (19980, "tcp"), (8099, "tcp"), (8883, "tcp"),
                                             (20002, "udp"), (18080, "tcp"), (53, "udp")]
     assert dict(((p, t), h) for p, t, h in full)[(53, "udp")] == "192.0.2.10"
     assert dict(((p, t), h) for p, t, h in full)[(18080, "tcp")] == "127.0.0.1"
@@ -584,7 +584,7 @@ def test_default_gateway_skips_malformed_lines(tmp_path):
 
 def test_default_ports_never_bind_a_name():
     assert dict(((p, t), h) for p, t, h in pf.default_ports("homeassistant.example.test", dns=True)) == {
-        (19974, "tcp"): "", (19980, "tcp"): "", (8099, "tcp"): "127.0.0.1", (53, "udp"): ""}
+        (19973, "tcp"): "", (19980, "tcp"): "", (8099, "tcp"): "127.0.0.1", (53, "udp"): ""}
 
 
 def test_run_all_survives_a_broken_hub_attribute():

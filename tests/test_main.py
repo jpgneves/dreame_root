@@ -120,10 +120,12 @@ def test_bind_table_host_network_and_test_host(monkeypatch):
 
 def test_dns_names():
     names = entry.dns_names(wcfg())
-    assert names == [f"{entry.ROBOT_SHARD}.mt.eu.iot.mova-tech.com"]
+    assert names == ["1000.mt.eu.iot.dreame.tech", "10000.mt.eu.iot.dreame.tech", "90000.mt.eu.iot.dreame.tech"]
     names = entry.dns_names(wcfg(hub=True, tx_product_key=PK, integration_api=True))
-    assert "eu.iot.mova-tech.com" in names and f"{PK.lower()}.ap-bangkok.iothub.tencentdevices.com" in names
+    assert "eu.iot.dreame.tech" in names and f"{PK.lower()}.ap-bangkok.iothub.tencentdevices.com" in names
     assert set(entry.STUN_NAMES) <= set(names) and entry.GATEWAY_NAME in names and len(names) == len(set(names))
+    mova_names = entry.dns_names(wcfg(iot_domain="iot.mova-tech.com", mqtt_shards="20000", integration_api=True))
+    assert mova_names == ["20000.mt.eu.iot.mova-tech.com", "eu.iot.mova-tech.com"]
 
 
 def test_primary_ipv4_from_supervisor_network_info():
@@ -688,4 +690,25 @@ def test_album_export_without_photo_export_does_not_run(tls_files, tmp_path):
             assert state["album_export"] is None and app.album.sink is None
         finally:
             await entry.stop(app)
+    run(go())
+
+
+def test_dev_start_adopts_reported_model_when_default(tls_files, tmp_path):
+    async def go():
+        app = await entry.start(wcfg(tls_files), tmp_path, "127.0.0.1")
+        try:
+            app.robot._dev_start(1, {"ver": "4.3.9_1853", "model": "dreame.vacuum.r2599a",
+                                     "domain": "10000.mt.eu.iot.dreame.tech:19973"})
+            assert app.robot.model == "dreame.vacuum.r2599a"
+            assert app.robot.bind_domain == "10000.mt.eu.iot.dreame.tech:19973"
+            assert app.forward.model == "dreame.vacuum.r2599a"
+            assert app.api.cfg.device_model == "dreame.vacuum.r2599a"
+        finally:
+            await entry.stop(app)
+        pinned = await entry.start(wcfg(tls_files, device_model="dreame.vacuum.pinned"), tmp_path, "127.0.0.1")
+        try:
+            pinned.robot._dev_start(1, {"ver": "4.3.9_1853", "model": "dreame.vacuum.other"})
+            assert pinned.forward.model == "dreame.vacuum.pinned"
+        finally:
+            await entry.stop(pinned)
     run(go())

@@ -9,6 +9,8 @@ _REQUIRED = object()
 _TOPIC_UNSAFE = re.compile(r"[/+#\x00]")
 _DID = re.compile(r"-?[0-9]+")  # a DID can be negative (issue #1)
 _HOST_PORT = re.compile(r"[A-Za-z0-9.-]+:([0-9]{1,5})")  # hub_passthrough: host:port (PHASE2 C4)
+_DOMAIN = re.compile(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
+_SHARDS = re.compile(r"[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*")
 
 
 class ConfigError(ValueError):
@@ -30,13 +32,15 @@ class Config:
     # robot and integration identity
     device_id: str = _opt("str?", "")
     device_uid: str = _opt("str?", "")
-    device_model: str = _opt("str", "mova.vacuum.r2582a")
+    device_model: str = _opt("str", "dreame.vacuum.x60")
     region: str = _opt("str", "eu")
-    device_name: str = _opt("str", "MOVA V50 Ultra")
+    device_name: str = _opt("str", "Dreame X60 Ultra")
+    iot_domain: str = _opt("str", "iot.dreame.tech")
+    mqtt_shards: str = _opt("str", "1000,10000,90000")
     mac: str = _opt("str?", "")
     device_ip: str = _opt("str?", "")
     # network
-    broker_port: int = _opt("port", 19974)
+    broker_port: int = _opt("port", 19973)
     api_port: int = _opt("port", 13267)
     upload_http_port: int = _opt("port", 19980)
     web_port: int = _opt("port", 8099)
@@ -77,6 +81,9 @@ class Config:
     # other
     log_level: str = _opt(("debug", "info", "warning", "error"), "info")
 
+    def shards(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(s for s in self.mqtt_shards.split(",") if s))
+
 
 def _valid(kind, value):
     if kind == "port":
@@ -113,6 +120,10 @@ def load(path="/data/options.json") -> Config:
     for name in ("device_uid", "device_model", "region"):
         if name in values and _TOPIC_UNSAFE.search(values[name]):
             errors.append(f"{name}: must not contain / + # or NUL (used in MQTT topics)")
+    if "iot_domain" in values and not _DOMAIN.fullmatch(values["iot_domain"]):
+        errors.append("iot_domain: must be a domain name like iot.dreame.tech")
+    if "mqtt_shards" in values and not _SHARDS.fullmatch(values["mqtt_shards"]):
+        errors.append("mqtt_shards: must be comma-separated shard names like 1000,10000,90000")
     passthrough = values.get("hub_passthrough")
     if passthrough and not ((m := _HOST_PORT.fullmatch(passthrough)) and 1 <= int(m.group(1)) <= 65535):
         errors.append("hub_passthrough: must be empty or host:port")

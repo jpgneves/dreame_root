@@ -22,9 +22,13 @@ def write(tmp_path, options):
 def test_defaults_with_only_required(tmp_path):
     cfg = load(write(tmp_path, REQUIRED))
     assert cfg.advertise_host == "203.0.113.10"
-    assert cfg.device_model == "mova.vacuum.r2582a"
+    assert cfg.device_model == "dreame.vacuum.x60"
+    assert cfg.device_name == "Dreame X60 Ultra"
+    assert cfg.iot_domain == "iot.dreame.tech"
+    assert cfg.mqtt_shards == "1000,10000,90000"
+    assert cfg.shards() == ("1000", "10000", "90000")
     assert cfg.region == "eu"
-    assert cfg.broker_port == 19974
+    assert cfg.broker_port == 19973
     assert cfg.api_port == 13267
     assert cfg.upload_http_port == 19980
     assert cfg.web_port == 8099
@@ -88,6 +92,7 @@ def test_hub_passthrough_bad(tmp_path, value):
     {"discovery_set": "everything"}, {"log_level": "trace"},
     {"device_id": "unknown"}, {"device_id": 1000000001}, {"device_id": "10/1"}, {"device_id": "-"}, {"device_id": "1-2"},
     {"region": "e/u"}, {"device_model": "a+b"}, {"device_uid": "#"},
+    {"iot_domain": "nodot"}, {"iot_domain": "a/b.com"}, {"mqtt_shards": ""}, {"mqtt_shards": "1000,2000/3"},
     {"camera_pin": 1234}, {"device_name": ""}, {"advertise_host": 5},
     {"integration_api": "false"}, {"hub": 1}, {"camera_pin_change": "true"}, {"camera_pin_remove": 1}, {"dns": "yes"}, {"dns": False}, {"hub_passthrough": 5},
 ])

@@ -111,14 +111,14 @@ async def check_python(self_test, version=sys.version_info, psk_api=hasattr(ssl.
 
 # ---------------------------------------------------------------- ports
 
-def default_ports(advertise_host, hub=False, dns=False):
+def default_ports(advertise_host, hub=False, dns=False, broker_port=19973):
     """The D5 port list with the C3 bind addresses. A host that is not an IPv4 literal binds all addresses (no name
     lookup in the event loop); check_advertise_host reports it."""
     try:
         advertise_host = str(ipaddress.IPv4Address(advertise_host))
     except ValueError:
         advertise_host = ""
-    ports = [(19974, "tcp", ""), (19980, "tcp", advertise_host), (8099, "tcp", "127.0.0.1")]
+    ports = [(broker_port, "tcp", ""), (19980, "tcp", advertise_host), (8099, "tcp", "127.0.0.1")]
     if hub:
         ports += [(8883, "tcp", ""), (20002, "udp", ""), (18080, "tcp", "127.0.0.1")]
     if dns:
@@ -415,7 +415,7 @@ async def check_robot(stats, wait=0.0, poll=1.0):
         return Result("robot", False, "no_connect_packet",
                       "the robot completed TLS but sent no MQTT CONNECT that was accepted", detail)
     return Result("robot", False, "no_connection",
-                  "no connection from the robot: check its DNS answers and that a firewall does not block 19974",
+                  "no connection from the robot: check its DNS answers and that a firewall does not block 19973",
                   detail)
 
 
