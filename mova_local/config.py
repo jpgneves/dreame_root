@@ -79,6 +79,7 @@ class Config:
     hub_passthrough: str = _opt("str?", "")  # PHASE2 C4: host:port for non-robot peers on 8883
     dns: str = _opt(("off", "on"), "off")  # PHASE2 D3: built-in DNS
     # other
+    install_card: bool = _opt("bool", True)  # auto-installs dreame-local-card.js into /homeassistant/www + Lovelace resources
     log_level: str = _opt(("debug", "info", "warning", "error"), "info")
 
     def shards(self) -> tuple[str, ...]:

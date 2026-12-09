@@ -127,6 +127,10 @@ class Discovery:
         self.ctx = ctx if ctx is not None else Context(robot)
         self.commands = self.ctx.commands  # the one rate limiter, shared with provider routes
         self.commands.rooms, self.commands.saved_map_id = self._room_ids, self._select_map_id
+        if self.forward is not None and hasattr(self.forward, "clear_path"):
+            self.commands.on_clean_start = self.forward.clear_path
+        self._task_was_open = None
+        self._last_live_frame = None
         self._entities = {}  # provider suffix -> component, as of the last provider_configs()
         for p in self.ctx.providers:
             for key in getattr(p, "commands", {}):
@@ -395,13 +399,21 @@ class Discovery:
         """Camera image, attributes and availability into out; returns (room under the robot, vacuum segments)."""
         saved, live = self.saved(), self.forward.live if self.forward is not None else None
         dock, task = ent.on_dock(c), ent.task_open(c)
+        if self._task_was_open is False and task and self.forward is not None and hasattr(self.forward, "clear_path"):
+            fresh_tr = mapimg.tail_json(live).get("tr") if live is not None and live is not self._last_live_frame else ""
+            self.forward.clear_path()
+            if isinstance(fresh_tr, str) and fresh_tr and hasattr(self.forward, "_set_path"):
+                self.forward._set_path(fresh_tr)
+        self._task_was_open = task
+        self._last_live_frame = live
         room, segments = None, NO_SEGMENTS
         out[f"{base}/avail/map"] = b"offline"
         if saved is not None:
             name, attributes = mapimg.current_room_sensor(saved, live, dock)
             room = None if name is None else (attributes["room_id"], name)
             segments = mapimg.vacuum_attributes(saved, live, dock, task)
-            out[f"{base}/camera/map/attributes"] = _json(mapimg.camera_attributes(saved, live, dock, task))
+            path_text = getattr(self.forward, "path", "") if self.forward is not None else ""
+            out[f"{base}/camera/map/attributes"] = _json(mapimg.camera_attributes(saved, live, dock, task, path_text))
             if len(saved.png) <= IMAGE_MAX:  # the session's sent-dedupe publishes it again only when the bytes change
                 out[f"{base}/camera/map/image"] = saved.png
                 out[f"{base}/avail/map"] = b"online"

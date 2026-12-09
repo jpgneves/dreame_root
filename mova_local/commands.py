@@ -81,10 +81,11 @@ def word(payload, limit=64):
 
 
 class Commands:
-    def __init__(self, robot, rooms=lambda: None, saved_map_id=lambda: None):
+    def __init__(self, robot, rooms=lambda: None, saved_map_id=lambda: None, on_clean_start=lambda: None):
         """rooms(): room ids of the current map (§6.5), or None while no map is known. saved_map_id(): the map id
         to select before a room clean (option select_saved_map_before_room_clean, PROTOCOL §9), or None."""
         self.robot, self.rooms, self.saved_map_id = robot, rooms, saved_map_id
+        self.on_clean_start = on_clean_start
         self._map_waiting = False  # a 6/1 request waits for its reply
         self._last_step = -math.inf  # loop time of the last remote step sent
         self._last_move = -math.inf  # loop time of the last non-zero remote step sent
@@ -115,7 +116,13 @@ class Commands:
         """§5.1 vacuum commands. pause, stop and return_to_base are never dropped or delayed (§7.6)."""
         c, w = self.robot.cache, word(payload)
         if w == "start":
-            self._limited("start", "drop", lambda: action(WASH, "1,1") if ent.washing_paused(c) else action(START))
+            def _start_build():
+                if ent.washing_paused(c):
+                    return action(WASH, "1,1")
+                if not ent.task_open(c):
+                    self.on_clean_start()
+                return action(START)
+            self._limited("start", "drop", _start_build)
         elif w in ("pause", "stop", "return_to_base"):
             self._drop_remote()  # no queued move and no watchdog 0/0 after these
             self._last_move = -math.inf  # nor a shutdown 0/0
@@ -207,6 +214,8 @@ class Commands:
 
     async def _provider_send(self, name, params):
         try:
+            if name in ("clean_zone", "clean_spot", "goto", "follow_path", "start_shortcut"):
+                self.on_clean_start()
             await self.extra[name](params)
         except Exception as e:  # a provider bug or a refused call ends this command only
             log.warning("send_command %.40r failed: %s", name, type(e).__name__)
@@ -244,6 +253,7 @@ class Commands:
         c = self.robot.cache
 
         def build():
+            self.on_clean_start()
             suction = ent.num(c, FAN)
             suction = suction if suction in range(4) else 1
             water = WATER_LEVEL.get(ent.humidity(ent.num(c, (28, 1))), 2)

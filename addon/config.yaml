@@ -1,6 +1,6 @@
 # Kept flat (one "key: value" per line, values quoted) so tests/test_addon_packaging.py can read it without a YAML library.
 name: "Dreame Local"
-version: "0.3.12"
+version: "0.3.13"
 slug: "mova_local"
 description: "Local stand-in for the Dreame/MOVA cloud: robot MQTT broker, uploads, real-time video hub and a setup page"
 arch:
@@ -30,6 +30,8 @@ map:
   - "share:ro"
   # photo_export writes the robot's photos under /media (Home Assistant's media folder or a network share there)
   - "media:rw"
+  # install_card copies dreame-local-card.js into /homeassistant/www/ without manual file copying on HAOS
+  - "homeassistant_config:rw"
 options:
   advertise_host: ""
   tls_cert_file: ""
@@ -76,6 +78,7 @@ options:
   hub: false
   hub_passthrough: ""
   dns: "off"
+  install_card: true
   log_level: "info"
 schema:
   advertise_host: "str?"
@@ -123,4 +126,5 @@ schema:
   hub: "bool"
   hub_passthrough: "str?"
   dns: "list(off|on)"
+  install_card: "bool"
   log_level: "list(debug|info|warning|error)"

@@ -113,8 +113,10 @@ def _top_level(text):
 
 
 def test_map_is_read_only_but_media():
-    # EXTRAS §5.1; /media is written by photo_export only
-    assert _list_items(CONFIG_YAML.read_text(), "map") == ['"ssl:ro"', '"share:ro"', '"media:rw"']
+    # EXTRAS §5.1; /media is written by photo_export, /homeassistant/www by card_install
+    assert _list_items(CONFIG_YAML.read_text(), "map") == [
+        '"ssl:ro"', '"share:ro"', '"media:rw"', '"homeassistant_config:rw"'
+    ]
 
 
 def test_home_assistant_api_for_say():

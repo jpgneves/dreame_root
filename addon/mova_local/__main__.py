@@ -34,7 +34,7 @@ import time
 from types import SimpleNamespace
 
 from . import cloud_api, config, dnsd, extras, hass_ws, httpd, hub, mapdata, mapvault, preflight, provider, say
-from . import album, cruise, gallery, mapedit, onboard, photo_export, rooms, settings, shortcuts, station, tasks, teasepet
+from . import album, card_install, cruise, gallery, mapedit, onboard, photo_export, rooms, settings, shortcuts, station, tasks, teasepet
 from . import mqtt_codec as m
 from . import takephoto, uploads, voices, web
 from .ui import map as map_page
@@ -580,6 +580,10 @@ async def start(cfg, root, host=None):
                               lambda method, params: robot.call(method, params, web.COMMAND_TIMEOUT, DEBUG),
                               camera, app.extras, app.say, forward.saved_map_file, ctx=ctx, device_ip=cfg.device_ip)
     app.held.add((cfg.web_port, "tcp"))
+    if cfg.install_card:
+        card_task = asyncio.get_running_loop().create_task(card_install.provision())
+        app.tasks.add(card_task)
+        card_task.add_done_callback(app.tasks.discard)
     if cfg.mqtt_host and not setup_mode:  # RULES §2: empty = no discovery entities
         app.discovery = Discovery(cfg, broker, robot, store, app.extras, voices.Voices(robot, cfg), forward, ctx=ctx,
                                   photos=app.photo_export)

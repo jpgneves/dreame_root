@@ -373,12 +373,15 @@ def test_current_room():
 
 def test_camera_vacuum_and_sensor_attributes():
     m = mapimg.build(make_frame("A"), "A", updated_at="2026-01-01T00:00:00+00:00")
-    tail = {"combinecleanedarea": [[A_ID]], "combinenotcleanedarea": [[B_ID]]}
+    tail = {"combinecleanedarea": [[A_ID]], "combinenotcleanedarea": [[B_ID]], "tr": "S-900,-400L50,0L50,0L0,100"}
     f1 = live(robot=(LEFT + 2 * GRID + 10, TOP + 2 * GRID + 10, 0), tail=tail)
     a1 = mapimg.camera_attributes(m, f1, on_dock=False, task_open=True)
     assert set(a1) == {"rooms", "calibration_points", "vacuum_position", "charger_position",
-                       "completed_segments", "pending_segments", "updated_at", "map_id"}
+                       "completed_segments", "pending_segments", "path", "carpets", "carpet_grid",
+                       "no_go", "no_mop", "virtual_walls", "updated_at", "map_id"}
     assert a1["completed_segments"] == [A_ID] and a1["pending_segments"] == [B_ID] and a1["map_id"] == 3
+    assert a1["path"] == [["S", -900, -400, -800, -400, -800, -300]]
+    assert a1["carpet_grid"]["runs"]  # synthetic pixels set carpet=(x+y)%3==0
     json.dumps(a1)  # publishable as is
     f2 = live(robot=(LEFT + 6 * GRID, TOP + GRID + 5, 90), tail=tail)
     a2 = mapimg.camera_attributes(m, f2, on_dock=False, task_open=True)
@@ -392,3 +395,50 @@ def test_camera_vacuum_and_sensor_attributes():
     assert state == "Kitchen 2"
     assert attrs == {"room_id": A_ID, "room_name": "Kitchen 2", "room_icon": "mdi:home-outline"}
     assert mapimg.current_room_sensor(m, None, on_dock=False) == (None, None)
+
+
+def test_room_floor_material_and_direction():
+    seg = {
+        str(A_ID): {"type": 4, "index": 0, "material": 2, "direction": 0},
+        str(B_ID): {"type": 1, "index": 0, "material": 3},  # v1 vertical wood -> material 1, direction 90
+    }
+    m = mapimg.build(make_frame("A", tail={"seg_inf": seg}), "A")
+    assert m.rooms[str(A_ID)]["material"] == 2 and m.rooms[str(A_ID)]["direction"] == 0
+    assert m.rooms[str(B_ID)]["material"] == 1 and m.rooms[str(B_ID)]["direction"] == 90
+    seg4 = {str(A_ID): {"material": 4}}
+    m4 = mapimg.build(make_frame("A", tail={"seg_inf": seg4}), "A")
+    assert m4.rooms[str(A_ID)]["material"] == 1 and m4.rooms[str(A_ID)]["direction"] == 0
+
+
+def test_decode_path_operators_collinear_and_cap():
+    # Leading relative L before an absolute point (e.g. truncated buffer) is skipped;
+    # collinear L steps merge; lowercase l (P-frame) is absolute continuation; W/M start new polylines.
+    tr = "L10,10S100,200L50,0L50,0l250,200L0,100M250,300L-50,0W0,0L0,-80"
+    assert mapimg.decode_path(tr) == [
+        ["S", 100, 200, 250, 200, 250, 300],
+        ["M", 250, 300, 200, 300],
+        ["W", 0, 0, 0, -80],
+    ]
+    assert mapimg.decode_path("S0,0L10,0L0,10L10,0L0,10", max_points=3) == [["S", 10, 10, 20, 10, 20, 20]]
+    assert mapimg.decode_path("") == [] and mapimg.decode_path(None) == []
+
+
+def test_carpets_and_zones_from_tail():
+    tail = {
+        "seg_inf": seg_inf_default(),
+        "vw": {
+            "rect": [[100, 200, -100, 50]],
+            "mop": [[0, 0, 300, 400, 0]],
+            "line": [[-500, -500, 500, -500]],
+            "addcpt": [[0, 0, 200, 100, 1, 1, 6], [-800, -400, -600, -200, 2, 0, 5], [1000, 1000, 1200, 1200, 3, 0]],
+            "nocpt": [[950, 950, 1250, 1250]],
+        },
+        "carpet_polygon": {"7": [[0, 0, 400, 0, 400, 300, 0, 300], 5, 0]},
+    }
+    m = mapimg.build(make_frame("A", tail=tail), "A")
+    attrs = mapimg.camera_attributes(m, None, on_dock=True, task_open=False)
+    assert attrs["no_go"] == [[-100, 50, 100, 200]]
+    assert attrs["no_mop"] == [[0, 0, 300, 400]]
+    assert attrs["virtual_walls"] == [[-500, -500, 500, -500]]
+    kinds = [c["kind"] for c in attrs["carpets"]]
+    assert kinds == ["ellipse", "rect", "poly"]  # 3rd addcpt masked by nocpt

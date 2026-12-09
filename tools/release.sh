@@ -16,6 +16,11 @@ case "$dest" in
 esac
 
 export COPYFILE_DISABLE=1  # macOS: no ._* AppleDouble files in the copy
+if [ -f card/dreame-local-card.js ]; then
+    mkdir -p mova_local/ui dist
+    cp card/dreame-local-card.js mova_local/ui/dreame-local-card.js
+    cp card/dreame-local-card.js dist/dreame-local-card.js
+fi
 rm -rf "$dest"
 mkdir -p "$dest"
 rsync -r --exclude '__pycache__/' --exclude '*.pyc' --exclude '._*' --exclude '.DS_Store' --exclude 'tests/' \

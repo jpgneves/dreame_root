@@ -6,6 +6,7 @@ Pure: no I/O, no logging of map values. Layout tables follow Tasshack dreame-vac
 import base64
 import binascii
 import json
+import re
 import struct
 import zlib
 from dataclasses import dataclass
@@ -14,6 +15,9 @@ LAYOUTS = ("A", "B", "C")
 OUTSIDE, FLOOR, WALL = 0, 254, 255
 NO_POSE = 32767
 SCALE_MAX_PIXELS = 4_000_000
+CARPET_RUNS_MAX = 600
+PATH_POINTS_MAX = 1500
+_TR_TOKEN = re.compile(r"([MWSLl])(-?\d+),(-?\d+)")
 
 ROOM_TYPE_NAMES = {
     0: "Room", 1: "Living Room", 2: "Primary Bedroom", 3: "Study", 4: "Kitchen", 5: "Dining Hall",
@@ -57,11 +61,50 @@ def _cell(p, layout):
 _TABLES = {lay: tuple(bytes(_cell(p, lay)[i] for p in range(256)) for i in (0, 1)) for lay in LAYOUTS}
 
 
+def _is_carpet_byte(p, layout):
+    """True when pixel byte `p` carries the saved-map carpet flag on a floor/room cell (§6.3)."""
+    if layout == "A":
+        return bool((p & 0x80) == 0 and (p & 0x3F) and (p & 0x40))
+    if layout == "B":
+        rid = p >> 2
+        return bool((p & 3) == 3 and (1 <= rid <= 60 or (rid == 0 and (p & 0x3F) in (1, 3))))
+    rid, wall = p & 0x1F, (p >> 5) & 3
+    return bool((p & 0x80) and 1 <= rid <= 30 and wall != 3)
+
+
+_CARPET_TABLES = {lay: bytes(1 if _is_carpet_byte(p, lay) else 0 for p in range(256)) for lay in LAYOUTS}
+
+
 def decode_cells(pixels, layout):
     """(room, image): bytes per cell, index width*y+x. room: 0 outside, 1..63 room (border included), 254 floor,
     255 wall. image: the same with a room's border as wall."""
     room_t, image_t = _TABLES[layout]
     return pixels.translate(room_t), pixels.translate(image_t)
+
+
+def carpet_runs(pixels, width, height, layout, cap=CARPET_RUNS_MAX):
+    """Horizontal RLE runs [x_start, y, count, ...] of carpet-flagged pixels; capped at `cap` runs."""
+    flags = pixels.translate(_CARPET_TABLES[layout])
+    if not any(flags):
+        return []
+    runs = []
+    for y in range(height):
+        row = flags[y * width:(y + 1) * width]
+        if not any(row):
+            continue
+        x = 0
+        while x < width:
+            x0 = row.find(1, x)
+            if x0 == -1:
+                break
+            x1 = row.find(0, x0 + 1)
+            if x1 == -1:
+                x1 = width
+            runs.extend((x0, y, x1 - x0))
+            if len(runs) >= cap * 3:
+                return runs
+            x = x1
+    return runs
 
 
 def tail_json(frame):
@@ -207,8 +250,164 @@ def rooms(frame, layout):
              "x": left + lx * g + g // 2, "y": top + ly * g + g // 2}
         if custom:
             r["custom_name"] = custom
+        mat, direction = info.get("material"), info.get("direction")
+        if _int(mat):
+            if mat == 3:  # v1 wood vertical [T dreame/map.py:4729-4738]
+                mat, direction = 1, 90
+            elif mat == 4:  # v1 wood horizontal
+                mat, direction = 1, 0
+            r["material"] = mat
+        if _int(direction):
+            r["direction"] = direction
         out[str(rid)] = r
     return out, room, (left, top)
+
+
+def _num(v):
+    return type(v) in (int, float) and not isinstance(v, bool)
+
+
+def _sorted_box(item):
+    if isinstance(item, list) and len(item) >= 4 and all(_num(v) for v in item[:4]):
+        x0, x1 = sorted((int(round(item[0])), int(round(item[2]))))
+        y0, y1 = sorted((int(round(item[1])), int(round(item[3]))))
+        return [x0, y0, x1, y1]
+    return None
+
+
+def zones_from_tail(tail):
+    """{"no_go": [...], "no_mop": [...], "virtual_walls": [...]} in robot mm from `vw`."""
+    vw = tail.get("vw") if isinstance(tail.get("vw"), dict) else {}
+    no_go = [b for i in (vw.get("rect") or ()) if isinstance(vw.get("rect"), list) and (b := _sorted_box(i))]
+    no_mop = [b for i in (vw.get("mop") or ()) if isinstance(vw.get("mop"), list) and (b := _sorted_box(i))]
+    walls = [[int(round(i[0])), int(round(i[1])), int(round(i[2])), int(round(i[3]))]
+             for i in (vw.get("line") or ()) if isinstance(vw.get("line"), list)
+             and isinstance(i, list) and len(i) >= 4 and all(_num(v) for v in i[:4])]
+    return {"no_go": no_go, "no_mop": no_mop, "virtual_walls": walls}
+
+
+def carpets_from_tail(tail):
+    """Normalized carpet shapes from `vw.addcpt` and `carpet_polygon` / `carpet_info` (excluding `vw.nocpt`)."""
+    out = []
+    vw = tail.get("vw") if isinstance(tail.get("vw"), dict) else {}
+    deleted = [b for i in (vw.get("nocpt") or ()) if isinstance(vw.get("nocpt"), list) and (b := _sorted_box(i))]
+
+    def _masked(box):
+        cx, cy = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
+        return any(d[0] <= cx <= d[2] and d[1] <= cy <= d[3] for d in deleted)
+
+    addcpt = vw.get("addcpt")
+    if isinstance(addcpt, list):
+        for item in addcpt:
+            if not (isinstance(item, list) and len(item) >= 4 and all(_num(v) for v in item[:4])):
+                continue
+            shape = item[5] if len(item) > 5 and _int(item[5]) else 0
+            if shape == 1:
+                cx, cy = int(round(item[0])), int(round(item[1]))
+                rx, ry = abs(int(round(item[2]))), abs(int(round(item[3])))
+                box = [cx - rx, cy - ry, cx + rx, cy + ry]
+                if rx > 0 and ry > 0 and not _masked(box):
+                    out.append({"kind": "ellipse", "cx": cx, "cy": cy, "rx": rx, "ry": ry, "box": box})
+            else:
+                box = _sorted_box(item)
+                if box and not _masked(box):
+                    out.append({"kind": "rect", "box": box})
+
+    poly = tail.get("carpet_polygon")
+    if isinstance(poly, dict) and poly:
+        for v in poly.values():
+            coords = v[0] if isinstance(v, list) and v and isinstance(v[0], list) else None
+            hidden = len(v) > 2 and bool(v[2]) if isinstance(v, list) else False
+            if hidden or not coords or len(coords) < 6 or len(coords) % 2 or not all(_num(c) for c in coords):
+                continue
+            pts = [int(round(c)) for c in coords[:120]]
+            xs, ys = pts[0::2], pts[1::2]
+            box = [min(xs), min(ys), max(xs), max(ys)]
+            if not _masked(box):
+                out.append({"kind": "poly", "points": pts, "box": box})
+    elif isinstance(tail.get("carpet_info"), dict):
+        for v in tail["carpet_info"].values():
+            box = _sorted_box(v)
+            if box and not _masked(box):
+                out.append({"kind": "rect", "box": box})
+    return out
+
+
+def decode_path(tr, max_points=PATH_POINTS_MAX):
+    """Decodes Dreame `tr` path text into compact polylines `[[mode, x0, y0, x1, y1, ...], ...]`.
+
+    Operators [T dreame/map.py:4431-4458, 8367-8384]:
+    - `S` (sweep), `W` (mop/wash), `M` (move/transit): absolute (x, y) in robot mm; starts a new polyline.
+    - `l`: absolute (x, y) in robot mm (P-frame continuation); continues the active polyline.
+    - `L`: relative delta (dx, dy) in robot mm from the previous point; ignored before the first absolute point.
+    Collinear intermediate points are merged and output is capped to the newest `max_points` points.
+    """
+    if not isinstance(tr, str) or not tr:
+        return []
+    segments = []
+    cur_mode = "S"
+    pts = []  # [(x, y), ...]
+    cx = cy = 0
+    have_pos = False
+
+    def _append_pt(nx, ny):
+        if pts and pts[-1] == (nx, ny):
+            return
+        if len(pts) >= 2:
+            (x0, y0), (x1, y1) = pts[-2], pts[-1]
+            dx1, dy1 = x1 - x0, y1 - y0
+            dx2, dy2 = nx - x1, ny - y1
+            if dx1 * dy2 == dy1 * dx2 and dx1 * dx2 + dy1 * dy2 >= 0:
+                pts[-1] = (nx, ny)
+                return
+        pts.append((nx, ny))
+
+    def _flush():
+        if len(pts) >= 2:
+            flat = [cur_mode]
+            for px, py in pts:
+                flat.extend((px, py))
+            segments.append(flat)
+
+    for m in _TR_TOKEN.finditer(tr):
+        op, x, y = m.group(1), int(m.group(2)), int(m.group(3))
+        if op in ("S", "W", "M"):
+            _flush()
+            cur_mode = op
+            cx, cy, have_pos = x, y, True
+            pts = [(cx, cy)]
+        elif op == "l":
+            cx, cy, have_pos = x, y, True
+            if not pts:
+                cur_mode = "S"
+                pts = [(cx, cy)]
+            else:
+                _append_pt(cx, cy)
+        elif op == "L":
+            if not have_pos:
+                continue
+            cx += x
+            cy += y
+            _append_pt(cx, cy)
+    _flush()
+
+    if max_points and max_points > 1:
+        total = sum((len(s) - 1) // 2 for s in segments)
+        if total > max_points:
+            kept, rem = [], max_points
+            for seg in reversed(segments):
+                n = (len(seg) - 1) // 2
+                if n <= rem:
+                    kept.append(seg)
+                    rem -= n
+                else:
+                    if rem >= 2:
+                        kept.append([seg[0], *seg[1 + (n - rem) * 2:]])
+                    break
+                if rem <= 0:
+                    break
+            segments = list(reversed(kept))
+    return segments
 
 
 # ---------- image ----------
@@ -278,6 +477,9 @@ class SavedMap:
     scale: int
     calibration: list
     updated_at: object  # ISO text given by the caller; only an image change sets it
+    carpets: list = ()
+    carpet_runs: list = ()
+    zones: dict = None
 
 
 def build(frame, layout=None, updated_at=None):
@@ -291,9 +493,13 @@ def build(frame, layout=None, updated_at=None):
     s = scale_for(frame.width, frame.height)
     colour = {int(k): r["color_index"] for k, r in attr.items()}
     charger = _pose(frame.charger_x, frame.charger_y, frame.charger_angle, tail.get("nc"))
+    c_shapes = carpets_from_tail(tail)
+    c_runs = carpet_runs(frame.pixels, frame.width, frame.height, layout)
+    z_info = zones_from_tail(tail)
     return SavedMap(frame.map_id, layout, left, top, frame.grid_size, frame.width, frame.height, room, attr,
                     charger, render(image, frame.width, frame.height, colour, s), s,
-                    calibration(left, top, frame.grid_size, frame.height, s), updated_at)
+                    calibration(left, top, frame.grid_size, frame.height, s), updated_at,
+                    c_shapes, c_runs, z_info)
 
 
 def _pose(x, y, a, off=None):
@@ -342,11 +548,18 @@ def current_room(saved, pos):
     return min(inside)[1] if inside else None
 
 
-def camera_attributes(saved, live, on_dock, task_open):
+def camera_attributes(saved, live, on_dock, task_open, path_text=None):
     completed, pending = segments(live, task_open)
+    raw_tr = path_text if isinstance(path_text, str) and path_text else (
+        tail_json(live).get("tr") if live is not None else "")
+    zones = saved.zones or {"no_go": [], "no_mop": [], "virtual_walls": []}
+    c_grid = ({"left": saved.left, "top": saved.top, "grid": saved.grid, "runs": list(saved.carpet_runs)}
+              if saved.carpet_runs else None)
     return {"rooms": saved.rooms, "calibration_points": saved.calibration,
             "vacuum_position": vacuum_position(saved, live, on_dock), "charger_position": saved.charger,
             "completed_segments": completed, "pending_segments": pending,
+            "path": decode_path(raw_tr), "carpets": list(saved.carpets), "carpet_grid": c_grid,
+            "no_go": zones["no_go"], "no_mop": zones["no_mop"], "virtual_walls": zones["virtual_walls"],
             "updated_at": saved.updated_at, "map_id": saved.map_id}
 
 
