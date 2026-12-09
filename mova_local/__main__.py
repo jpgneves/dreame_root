@@ -459,7 +459,8 @@ async def start(cfg, root, host=None):
     app.setup_routes = SetupRoutes(app)
     sel = functools.partial(rooms.selected_map_id, forward.saved_map_file)  # selected map id (PLAN3 slice B)
     edit = mapedit.MapEdit(guard, store, vault, forward.saved_map_file, lambda: forward.live, cfg.advertise_host,
-                           cfg.upload_http_port, destructive_enabled=cfg.map_destructive)
+                           cfg.upload_http_port, destructive_enabled=cfg.map_destructive,
+                           on_select=forward.select_map_id)
     providers = [
         tasks.Tasks(),
         station.Station(robot, store),  # before settings: on a shared suffix the first provider wins (provider.py)

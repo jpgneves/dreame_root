@@ -666,10 +666,12 @@ class MapEdit:
     commands = {}
 
     def __init__(self, guard, store, vault, saved_file, live_frame, advertise_host, upload_port,
-                 destructive_enabled=False, clock=time.monotonic, sleep=asyncio.sleep):
+                 destructive_enabled=False, clock=time.monotonic, sleep=asyncio.sleep,
+                 on_select=lambda map_id: None):
         """saved_file(): path of upload /9 or None. live_frame(): newest live frames.Frame or None."""
         self.guard, self.store, self.vault = guard, store, vault
         self._saved_file, self._live_frame, self._sleep, self._clock = saved_file, live_frame, sleep, clock
+        self._on_select = on_select
         self._vault_url = f"http://{advertise_host}:{upload_port}/mapvault/"
         self.destructive_enabled = destructive_enabled
         self._last = None  # (/9 stat key, clock) when the last class R edit or undo went out
@@ -706,7 +708,7 @@ class MapEdit:
             ("POST", x + "mapping"): (_route(self._x_mapping), "ingress"),
             ("POST", x + "multi_floor"): (_route(self._multi_floor), "ingress"),
         }
-        self.send_commands = {"selected_map": self._command(self._map_select),
+        self.send_commands = {"selected_map": self._command(self._select),
                               "map_rotation": self._command(self._map_rotate)}
 
     def configs(self, ctx):
@@ -889,8 +891,10 @@ class MapEdit:
               "no saved map with this id", 404)
         _need(not entities.task_open(ctx.cache), "not while a task is open", 409)
         reply = await ctx.call("action", edit_params({"sm": {}, "mapid": body["map_id"]}))
+        res = _check(reply)
+        self._on_select(body["map_id"])
         log.info("saved map %d selected", body["map_id"])
-        return {"result": _check(reply)}
+        return {"result": res}
 
     async def _reset_walls(self, ctx, body):
         _keys(body, ("map_id",))
@@ -927,7 +931,9 @@ class MapEdit:
                                      "rotate_map", optional=("map_id",))
 
     async def _map_select(self, ctx, body):
-        return await self._list_edit(ctx, body, ("map_id",), select_map, "select_map")
+        out = await self._list_edit(ctx, body, ("map_id",), select_map, "select_map")
+        self._on_select(body["map_id"])
+        return out
 
     async def _edits_route(self, ctx, body):
         edits, undone, sealed = self._journal()

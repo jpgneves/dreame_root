@@ -76,6 +76,33 @@ def test_saved_map_needs_a_full_frame(tls_files, tmp_path):
     run(go())
 
 
+def test_saved_map_follows_curr_id_and_instant_floor_override(tls_files, tmp_path):
+    async def go():
+        async with app_ctx(tls_files, tmp_path, robot=False) as (app, c, aport, bport):
+            doc = json.dumps({
+                "curr_id": 8,
+                "mapstr": [
+                    {"map": to_text(raw_frame(map_id=7)), "name": "Ground Floor", "angle": 0},
+                    {"map": to_text(raw_frame(map_id=8)), "name": "Upstairs", "angle": 0},
+                ],
+            }).encode()
+            f = write_saved(tmp_path, doc)
+            os.utime(f, ns=(10, 10))
+            assert app.forward.saved_map().map_id == 8
+            assert app.forward.saved_map_list() == [
+                {"map_id": 7, "name": "Ground Floor", "selected": False},
+                {"map_id": 8, "name": "Upstairs", "selected": True},
+            ]
+            # Instant floor switch before /9 re-uploads
+            app.forward.select_map_id(7)
+            assert app.forward.saved_map().map_id == 7
+            assert app.forward.saved_map_list()[0]["selected"] is True
+            # When a fresh /9 arrives from the robot, its curr_id wins again
+            os.utime(f, ns=(20, 20))
+            assert app.forward.saved_map().map_id == 8
+    run(go())
+
+
 def test_path_collected_deduplicated_capped_and_cleared(tls_files, tmp_path):
     async def go():
         async with app_ctx(tls_files, tmp_path) as (app, c, aport, bport):

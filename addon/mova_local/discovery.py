@@ -166,6 +166,9 @@ class Discovery:
                 new = mapimg.build(frame, self.cfg.map_layout or None, datetime.now(timezone.utc).isoformat())
             except Exception as e:  # robot data: a map the model cannot read must not stop discovery
                 log.warning("saved map not usable: %s", type(e).__name__)
+        if new is not None and old is not None and new.map_id != old.map_id:
+            if self.forward is not None and hasattr(self.forward, "clear_path"):
+                self.forward.clear_path()  # switched floors: do not carry the old floor's trail over
         if new is not None and old is not None and new.png == old.png:
             new = dataclasses.replace(new, updated_at=old.updated_at)  # same picture: the page keeps its image
         if new is not None and len(new.png) > IMAGE_MAX:
@@ -413,7 +416,9 @@ class Discovery:
             room = None if name is None else (attributes["room_id"], name)
             segments = mapimg.vacuum_attributes(saved, live, dock, task)
             path_text = getattr(self.forward, "path", "") if self.forward is not None else ""
-            out[f"{base}/camera/map/attributes"] = _json(mapimg.camera_attributes(saved, live, dock, task, path_text))
+            saved_maps = self.forward.saved_map_list() if hasattr(self.forward, "saved_map_list") else None
+            out[f"{base}/camera/map/attributes"] = _json(
+                mapimg.camera_attributes(saved, live, dock, task, path_text, saved_maps))
             if len(saved.png) <= IMAGE_MAX:  # the session's sent-dedupe publishes it again only when the bytes change
                 out[f"{base}/camera/map/image"] = saved.png
                 out[f"{base}/avail/map"] = b"online"

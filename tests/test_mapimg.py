@@ -378,7 +378,8 @@ def test_camera_vacuum_and_sensor_attributes():
     a1 = mapimg.camera_attributes(m, f1, on_dock=False, task_open=True)
     assert set(a1) == {"rooms", "calibration_points", "vacuum_position", "charger_position",
                        "completed_segments", "pending_segments", "path", "carpets", "carpet_grid",
-                       "no_go", "no_mop", "virtual_walls", "updated_at", "map_id"}
+                       "no_go", "no_mop", "virtual_walls", "saved_maps", "updated_at", "map_id"}
+    assert a1["saved_maps"] == [{"map_id": 3, "name": "Floor 1", "selected": True}]
     assert a1["completed_segments"] == [A_ID] and a1["pending_segments"] == [B_ID] and a1["map_id"] == 3
     assert a1["path"] == [["S", -900, -400, -800, -400, -800, -300]]
     assert a1["carpet_grid"]["runs"]  # synthetic pixels set carpet=(x+y)%3==0

@@ -11,7 +11,7 @@
  * - Responsive layout: side-by-side on wide screens, stacked on mobile; full Light/Dark Home Assistant theme support
  */
 
-const CARD_VERSION = "1.1.0";
+const CARD_VERSION = "1.2.1";
 
 // Palette from mova_local/mapimg.py (§6.6): 0 outside, 1 wall, 2 floor, 3..6 room color_index 0..3
 const MAP_PALETTE = [
@@ -666,6 +666,38 @@ function prettyKey(val) {
     .replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
+/**
+ * Normalizes `camera.<P>_map.attributes.saved_maps` for the floor selector UI.
+ * Returns `{ maps: [{map_id, name, selected}], activeMapId, switching }`.
+ */
+function normalizeSavedMaps(camAttrs, pendingMapId = null) {
+  const rawList = Array.isArray(camAttrs?.saved_maps) ? camAttrs.saved_maps : [];
+  const maps = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i];
+    if (!item || typeof item.map_id !== "number") continue;
+    const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : `Floor ${i + 1}`;
+    maps.push({ map_id: item.map_id, name, selected: Boolean(item.selected) });
+  }
+  if (maps.length === 0 && typeof camAttrs?.map_id === "number") {
+    maps.push({ map_id: camAttrs.map_id, name: "Floor 1", selected: true });
+  }
+  const reportedId =
+    typeof camAttrs?.map_id === "number"
+      ? camAttrs.map_id
+      : maps.find((m) => m.selected)?.map_id ?? (maps[0]?.map_id ?? null);
+
+  let switching = false;
+  let activeMapId = reportedId;
+  if (typeof pendingMapId === "number" && maps.some((m) => m.map_id === pendingMapId)) {
+    if (reportedId !== pendingMapId) {
+      activeMapId = pendingMapId;
+      switching = true;
+    }
+  }
+  return { maps, activeMapId, switching };
+}
+
 function escapeHtml(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
@@ -753,9 +785,11 @@ const STYLES = `
     display: block;
     container-type: inline-size;
     --dlc-accent: var(--primary-color, #2d7ae8);
-    --dlc-accent-soft: color-mix(in srgb, var(--dlc-accent) 15%, transparent);
+    --dlc-accent-soft: color-mix(in srgb, var(--dlc-accent) 16%, transparent);
+    --dlc-surface: var(--ha-card-background, var(--card-background-color, #ffffff));
+    --dlc-pill-bg: color-mix(in srgb, var(--dlc-surface) 93%, var(--primary-text-color, #1a1a1a) 7%);
     --dlc-bg-subtle: var(--secondary-background-color, rgba(127, 127, 127, 0.08));
-    --dlc-border: var(--divider-color, rgba(127, 127, 127, 0.18));
+    --dlc-border: var(--divider-color, rgba(127, 127, 127, 0.22));
     --dlc-text: var(--primary-text-color, #1a1a1a);
     --dlc-muted: var(--secondary-text-color, #6b7280);
     --dlc-ok: var(--success-color, #22c55e);
@@ -1017,7 +1051,7 @@ const STYLES = `
     gap: 5px;
     padding: 8px 10px;
     border-radius: 10px;
-    background: var(--ha-card-background, var(--card-background-color, #fff));
+    background: var(--dlc-surface);
     border: 1px solid var(--dlc-border);
     font-size: 0.78rem;
     font-weight: 600;
@@ -1124,10 +1158,10 @@ const STYLES = `
     flex-shrink: 0;
   }
   .seg-btn.active {
-    background: var(--ha-card-background, var(--card-background-color, #fff));
+    background: var(--dlc-surface);
     color: var(--dlc-accent);
     font-weight: 650;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
   }
   .split-2 {
     display: grid;
@@ -1153,11 +1187,11 @@ const STYLES = `
     flex-shrink: 0;
   }
 
-  /* Map container */
+  /* Map container (normal flex column flow: controls never overlap each other or the floorplan) */
   .map-box {
     position: relative;
     flex: 1 1 auto;
-    min-height: 400px;
+    min-height: 420px;
     border-radius: var(--dlc-radius);
     background:
       radial-gradient(circle at 1px 1px, rgba(127, 127, 127, 0.13) 1px, transparent 0) 0 0 / 18px 18px,
@@ -1169,17 +1203,20 @@ const STYLES = `
     user-select: none;
     -webkit-user-select: none;
   }
-  .map-top {
-    position: absolute;
-    top: 10px;
-    left: 10px;
-    right: 10px;
-    z-index: 3;
+  .map-header {
     display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 10px 4px 10px;
+    z-index: 2;
+    flex-shrink: 0;
+  }
+  .map-top {
+    display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    pointer-events: none;
+    gap: 6px;
   }
   .map-modes, .map-tools {
     display: inline-flex;
@@ -1187,24 +1224,31 @@ const STYLES = `
     gap: 3px;
     padding: 3px;
     border-radius: 10px;
-    background: color-mix(in srgb, var(--ha-card-background, #fff) 88%, transparent);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
+    background: var(--dlc-pill-bg);
     border: 1px solid var(--dlc-border);
-    pointer-events: auto;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+    max-width: 100%;
+  }
+  .map-modes {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .map-modes::-webkit-scrollbar {
+    display: none;
   }
   .m-tab {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 5px 9px;
+    padding: 5px 8px;
     border-radius: 7px;
     font-size: 0.74rem;
     font-weight: 600;
     color: var(--dlc-muted);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
-  .m-tab ha-icon { --mdc-icon-size: 15px; }
+  .m-tab ha-icon { --mdc-icon-size: 15px; color: currentColor; }
   .m-tab.active {
     background: var(--dlc-accent);
     color: #fff;
@@ -1217,44 +1261,42 @@ const STYLES = `
     justify-content: center;
     border-radius: 7px;
     color: var(--dlc-text);
+    flex-shrink: 0;
   }
   .icon-btn:hover {
-    background: rgba(127, 127, 127, 0.14);
+    background: rgba(127, 127, 127, 0.18);
   }
   .icon-btn.on {
     color: var(--dlc-accent);
     background: var(--dlc-accent-soft);
   }
-  .icon-btn ha-icon { --mdc-icon-size: 16px; }
+  .icon-btn ha-icon {
+    --mdc-icon-size: 16px;
+    color: currentColor;
+  }
 
-  /* Floating Live Status & Floor Legend HUD on Map */
+  /* Live Status, Floor Selector & Floor Legend HUD */
   .map-hud {
-    position: absolute;
-    top: 48px;
-    left: 10px;
-    right: 10px;
-    z-index: 3;
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    pointer-events: none;
+    gap: 6px;
     flex-wrap: wrap;
   }
   .hud-status {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    flex-wrap: wrap;
+    gap: 5px 7px;
     padding: 5px 10px;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--ha-card-background, #fff) 86%, transparent);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
+    background: var(--dlc-pill-bg);
     border: 1px solid var(--dlc-border);
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1);
     font-size: 0.74rem;
-    line-height: 1.2;
+    line-height: 1.25;
     max-width: 100%;
+    min-width: 0;
   }
   .hud-pulse {
     position: relative;
@@ -1274,12 +1316,10 @@ const STYLES = `
   .hud-headline {
     font-weight: 650;
     color: var(--dlc-text);
-    white-space: nowrap;
   }
   .hud-sub {
     color: var(--dlc-muted);
     font-weight: 500;
-    white-space: nowrap;
   }
   .hud-legend {
     display: inline-flex;
@@ -1287,26 +1327,92 @@ const STYLES = `
     gap: 5px;
     flex-wrap: wrap;
   }
+  .hud-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .floor-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 999px;
+    background: var(--dlc-pill-bg);
+    border: 1px solid var(--dlc-border);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1);
+  }
+  .floor-bar.single {
+    padding: 4px 10px 4px 8px;
+    gap: 5px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--dlc-muted);
+  }
+  .floor-bar ha-icon {
+    --mdc-icon-size: 14px;
+    color: var(--dlc-muted);
+    margin-left: 4px;
+    flex-shrink: 0;
+  }
+  .floor-bar.single ha-icon {
+    margin-left: 0;
+  }
+  .floor-btn {
+    padding: 4px 9px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--dlc-muted);
+    white-space: nowrap;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .floor-btn:not(:disabled):hover {
+    color: var(--dlc-text);
+    background: rgba(127, 127, 127, 0.16);
+  }
+  .floor-btn.active {
+    background: var(--dlc-accent);
+    color: #fff;
+  }
+  .floor-btn.switching {
+    opacity: 0.78;
+  }
+  .floor-select {
+    font: inherit;
+    font-size: 0.73rem;
+    font-weight: 600;
+    color: var(--dlc-text);
+    background: transparent;
+    border: none;
+    padding: 3px 8px 3px 4px;
+    border-radius: 999px;
+    outline: none;
+    cursor: pointer;
+  }
+  .floor-select option {
+    background: var(--dlc-surface);
+    color: var(--dlc-text);
+  }
   .legend-chip {
     display: inline-flex;
     align-items: center;
     gap: 4px;
     padding: 3px 8px;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--ha-card-background, #fff) 82%, transparent);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
+    background: var(--dlc-pill-bg);
     border: 1px solid var(--dlc-border);
     font-size: 0.68rem;
     font-weight: 600;
-    color: var(--dlc-muted);
+    color: var(--dlc-text);
   }
   .swatch {
     width: 10px;
     height: 10px;
     border-radius: 3px;
     flex-shrink: 0;
-    border: 1px solid rgba(127, 127, 127, 0.35);
+    border: 1px solid rgba(127, 127, 127, 0.4);
   }
   .swatch.wood {
     background: repeating-linear-gradient(0deg, #d7a676 0px, #d7a676 3px, #b5804f 3px, #b5804f 4px);
@@ -1339,9 +1445,8 @@ const STYLES = `
     position: relative;
     flex: 1 1 auto;
     width: 100%;
-    height: 100%;
-    min-height: 400px;
-    padding: 78px 14px 58px 14px;
+    min-height: 290px;
+    padding: 10px 14px;
     box-sizing: border-box;
     display: flex;
     align-items: center;
@@ -1379,22 +1484,18 @@ const STYLES = `
   }
 
   .map-bottom {
-    position: absolute;
-    bottom: 10px;
-    left: 10px;
-    right: 10px;
-    z-index: 3;
+    margin: 4px 10px 10px 10px;
+    z-index: 2;
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
     padding: 7px 10px;
     border-radius: 11px;
-    background: color-mix(in srgb, var(--ha-card-background, #fff) 90%, transparent);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
+    background: var(--dlc-pill-bg);
     border: 1px solid var(--dlc-border);
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
     flex-wrap: wrap;
   }
   .map-hint {
@@ -1407,11 +1508,12 @@ const STYLES = `
     align-items: center;
     gap: 6px;
     margin-left: auto;
+    flex-wrap: wrap;
   }
   .rep-group {
     display: inline-flex;
     border-radius: 8px;
-    background: rgba(127, 127, 127, 0.12);
+    background: rgba(127, 127, 127, 0.14);
     padding: 2px;
     gap: 2px;
   }
@@ -1423,8 +1525,9 @@ const STYLES = `
     color: var(--dlc-muted);
   }
   .rep-btn.active {
-    background: var(--ha-card-background, #fff);
+    background: var(--dlc-surface);
     color: var(--dlc-accent);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
   }
   .action-pill {
     display: inline-flex;
@@ -1438,23 +1541,25 @@ const STYLES = `
     color: #fff;
   }
   .action-pill.ghost {
-    background: rgba(127, 127, 127, 0.14);
+    background: rgba(127, 127, 127, 0.16);
     color: var(--dlc-text);
   }
-  .action-pill ha-icon { --mdc-icon-size: 15px; }
+  .action-pill ha-icon { --mdc-icon-size: 15px; color: currentColor; }
 
   .toast {
     position: absolute;
-    top: 82px;
+    top: 10px;
     left: 50%;
     transform: translateX(-50%);
     z-index: 4;
     padding: 5px 12px;
     border-radius: 999px;
-    background: rgba(20, 20, 24, 0.86);
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.18);
     color: #fff;
     font-size: 0.75rem;
     font-weight: 550;
+    white-space: nowrap;
     pointer-events: none;
     opacity: 0;
     transition: opacity 0.2s ease;
@@ -1495,6 +1600,7 @@ class DreameLocalCard extends HTMLElement {
     this._repeats = 1;
     this._hoverRoom = 0;
     this._showPath = true;
+    this._pendingMapId = null;
 
     // Live position breadcrumb trail (fallback when backend `path` is empty, and smooth bridge)
     this._liveTrail = []; // [{x, y}] in robot mm
@@ -1654,10 +1760,12 @@ class DreameLocalCard extends HTMLElement {
           <div class="left-col" id="left-col"></div>
           <div class="right-col">
             <div class="map-box" id="map-box">
-              <div class="map-top" id="map-top"></div>
-              <div class="map-hud" id="map-hud"></div>
-              <div class="toast" id="toast"></div>
+              <div class="map-header">
+                <div class="map-top" id="map-top"></div>
+                <div class="map-hud" id="map-hud"></div>
+              </div>
               <div class="map-stage" id="map-stage">
+                <div class="toast" id="toast"></div>
                 <div class="map-empty" id="map-empty">Waiting for saved map…</div>
                 <div class="map-viewport" id="map-viewport" style="display:none;">
                   <canvas class="floor-canvas" id="floor-canvas"></canvas>
@@ -1684,6 +1792,8 @@ class DreameLocalCard extends HTMLElement {
 
     this._leftEl.addEventListener("click", (e) => this._onLeftClick(e));
     this._mapTopEl.addEventListener("click", (e) => this._onMapBarClick(e));
+    this._mapHudEl.addEventListener("click", (e) => this._onMapBarClick(e));
+    this._mapHudEl.addEventListener("change", (e) => this._onFloorSelectChange(e));
     this._mapBottomEl.addEventListener("click", (e) => this._onMapBarClick(e));
     this._bindMapPointerEvents();
     if (typeof ResizeObserver !== "undefined") {
@@ -2139,6 +2249,9 @@ class DreameLocalCard extends HTMLElement {
     }
 
     const attrs = cam.attributes;
+    if (this._pendingMapId !== null && attrs.map_id === this._pendingMapId) {
+      this._pendingMapId = null;
+    }
     this._affine = buildAffine(attrs.calibration_points);
     const roomsMetaSig = attrs.rooms
       ? Object.keys(attrs.rooms)
@@ -2225,15 +2338,28 @@ class DreameLocalCard extends HTMLElement {
   }
 
   _isDarkTheme() {
+    const cardEl = this.shadowRoot?.querySelector("ha-card") || this;
+    if (typeof getComputedStyle === "function") {
+      const rgbStr = getComputedStyle(cardEl).backgroundColor || "";
+      const m = rgbStr.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+      if (m && (m[4] === undefined || parseFloat(m[4]) > 0.2)) {
+        const lum = 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]);
+        return lum < 128;
+      }
+      const bg = getComputedStyle(this).getPropertyValue("--card-background-color").trim();
+      if (bg.startsWith("#") && (bg.length === 7 || bg.length === 4)) {
+        const hex = bg.length === 4 ? `#${bg[1]}${bg[1]}${bg[2]}${bg[2]}${bg[3]}${bg[3]}` : bg;
+        const r = parseInt(hex.slice(1, 3), 16);
+        const g = parseInt(hex.slice(3, 5), 16);
+        const b = parseInt(hex.slice(5, 7), 16);
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b < 128;
+      }
+    }
     if (this._hass?.themes && typeof this._hass.themes.darkMode === "boolean") {
       return this._hass.themes.darkMode;
     }
-    const bg = getComputedStyle(this).getPropertyValue("--card-background-color").trim();
-    if (bg.startsWith("#") && bg.length === 7) {
-      const r = parseInt(bg.slice(1, 3), 16);
-      const g = parseInt(bg.slice(3, 5), 16);
-      const b = parseInt(bg.slice(5, 7), 16);
-      return (r + g + b) / 3 < 110;
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      return window.matchMedia("(prefers-color-scheme: dark)").matches;
     }
     return false;
   }
@@ -2424,6 +2550,48 @@ class DreameLocalCard extends HTMLElement {
     const snap = this._getStatusSnapshot();
     const md = this._mapData;
     const camAttrs = this._st(this._ids.map)?.attributes || {};
+    const vacState = this._st(this._ids.vacuum)?.state || "unavailable";
+    const taskBusy = vacState === "cleaning" || vacState === "returning" || vacState === "paused";
+
+    const { maps, activeMapId, switching } = normalizeSavedMaps(camAttrs, this._pendingMapId);
+    let floorHtml = "";
+    if (maps.length > 4) {
+      floorHtml = `
+        <div class="floor-bar" title="${taskBusy ? "Finish or stop cleaning before switching floors" : "Select active floor"}">
+          <ha-icon icon="mdi:layers-outline"></ha-icon>
+          <select class="floor-select" data-floor-select="1" ${taskBusy ? "disabled" : ""}>
+            ${maps
+              .map(
+                (m) =>
+                  `<option value="${m.map_id}" ${m.map_id === activeMapId ? "selected" : ""}>${escapeHtml(m.name)}</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+      `;
+    } else if (maps.length > 1) {
+      floorHtml = `
+        <div class="floor-bar" title="${taskBusy ? "Finish or stop cleaning before switching floors" : "Switch active floor"}">
+          <ha-icon icon="mdi:layers-outline"></ha-icon>
+          ${maps
+            .map((m) => {
+              const isAct = m.map_id === activeMapId;
+              return `<button class="floor-btn ${isAct ? "active" : ""} ${isAct && switching ? "switching" : ""}"
+                              data-floor-id="${m.map_id}"
+                              data-floor-name="${escapeHtml(m.name)}"
+                              ${taskBusy ? "disabled" : ""}>${escapeHtml(m.name)}</button>`;
+            })
+            .join("")}
+        </div>
+      `;
+    } else if (maps.length === 1) {
+      floorHtml = `
+        <div class="floor-bar single" title="Active floor">
+          <ha-icon icon="mdi:layers-outline"></ha-icon>
+          <span>${escapeHtml(maps[0].name)}</span>
+        </div>
+      `;
+    }
 
     let hasWood = false;
     let hasTile = false;
@@ -2451,8 +2619,40 @@ class DreameLocalCard extends HTMLElement {
         <span class="hud-headline">${escapeHtml(snap.headline)}</span>
         ${snap.sub ? `<span class="hud-sub">· ${escapeHtml(snap.sub)}</span>` : ""}
       </div>
-      ${legendItems.length ? `<div class="hud-legend">${legendItems.join("")}</div>` : ""}
+      <div class="hud-right">
+        ${floorHtml}
+        ${legendItems.length ? `<div class="hud-legend">${legendItems.join("")}</div>` : ""}
+      </div>
     `;
+  }
+
+  _switchFloor(mapId, floorName) {
+    if (typeof mapId !== "number" || Number.isNaN(mapId)) return;
+    const curId = this._st(this._ids?.map)?.attributes?.map_id;
+    if (mapId === curId && this._pendingMapId === null) return;
+    this._pendingMapId = mapId;
+    this._selectedRooms = [];
+    this._zones = [];
+    this._dragZone = null;
+    this._pinTarget = null;
+    this._liveTrail = [];
+    this._zoom = 1;
+    this._panX = 0;
+    this._panY = 0;
+    this._sendVacCommand("selected_map", { map_id: mapId });
+    this._toast(`Switching to ${floorName || `Map ${mapId}`}…`);
+    this._paintFloorCanvas();
+    this._renderMapOverlay();
+    this._renderMapHud();
+    this._renderMapBars();
+  }
+
+  _onFloorSelectChange(e) {
+    const sel = e.target.closest("select[data-floor-select]");
+    if (!sel || sel.disabled) return;
+    const mapId = Number(sel.value);
+    const label = sel.options[sel.selectedIndex]?.textContent || `Map ${mapId}`;
+    this._switchFloor(mapId, label);
   }
 
   _renderMapOverlay() {
@@ -2892,6 +3092,11 @@ class DreameLocalCard extends HTMLElement {
     const btn = e.target.closest("button");
     if (!btn || btn.disabled) return;
 
+    if (btn.dataset.floorId !== undefined) {
+      this._switchFloor(Number(btn.dataset.floorId), btn.dataset.floorName);
+      return;
+    }
+
     if (btn.dataset.mode) {
       this._mapMode = btn.dataset.mode;
       this._dragZone = null;
@@ -3171,6 +3376,7 @@ DreameLocalCard._pure = {
   buildCarpetMask,
   normalizePathPolylines,
   describeRobotMapStatus,
+  normalizeSavedMaps,
   segmentRoomsFromRgba,
   prettyKey,
 };

@@ -25,6 +25,15 @@ def test_no_external_urls_or_private_ips():
     assert not re.search(r"\b(?:192\.168|10\.\d+|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+\b", JS_TEXT)
 
 
+def test_dark_mode_surface_vars_and_non_overlapping_map_bars():
+    # --ha-card-background is unset in HA's default dark theme; never fall back directly to #fff without --card-background-color
+    assert "var(--ha-card-background, #" not in JS_TEXT
+    for selector in (".map-top", ".map-hud", ".map-bottom"):
+        m = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", JS_TEXT)
+        assert m is not None, selector
+        assert "position: absolute" not in m.group(1), f"{selector} must stay in flex flow to avoid mobile overlap"
+
+
 def test_palette_matches_mapimg():
     m = re.search(r"const MAP_PALETTE = \[([\s\S]*?)\];", JS_TEXT)
     assert m is not None
@@ -71,8 +80,8 @@ def test_select_options_match_entities_table():
 
 def test_send_commands_match_backend():
     sent = set(re.findall(r'_sendVacCommand\("([^"]+)"', JS_TEXT))
-    allowed = set(commands.BUILT_IN_COMMANDS) | set(tasks.STATUS)
-    assert sent == {"clean_segment", "clean_zone", "goto", "request_map"}
+    allowed = set(commands.BUILT_IN_COMMANDS) | set(tasks.STATUS) | {"selected_map", "map_rotation"}
+    assert sent == {"clean_segment", "clean_zone", "goto", "request_map", "selected_map"}
     assert sent <= allowed
 
 
@@ -158,6 +167,17 @@ def test_pure_js_helpers_runtime(tmp_path):
         const stClean = p.describeRobotMapStatus({{ vacState: "cleaning", rawState: "sweeping_and_mopping", currentRoom: "Living Room", area: "14", duration: "18" }});
         if (stClean.kind !== "cleaning" || !stClean.headline.includes("Living Room") || !stClean.sub.includes("14 m²")) {{
           throw new Error("clean status failed: " + JSON.stringify(stClean));
+        }}
+
+        const floors = p.normalizeSavedMaps({{
+          map_id: 7,
+          saved_maps: [
+            {{ map_id: 7, name: "Ground Floor", selected: true }},
+            {{ map_id: 8, name: "Upstairs", selected: false }},
+          ],
+        }}, 8);
+        if (floors.maps.length !== 2 || floors.activeMapId !== 8 || !floors.switching) {{
+          throw new Error("floor selector failed: " + JSON.stringify(floors));
         }}
         logOut("OK");
         """,

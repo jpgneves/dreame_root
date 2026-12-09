@@ -548,19 +548,21 @@ def current_room(saved, pos):
     return min(inside)[1] if inside else None
 
 
-def camera_attributes(saved, live, on_dock, task_open, path_text=None):
+def camera_attributes(saved, live, on_dock, task_open, path_text=None, saved_maps=None):
     completed, pending = segments(live, task_open)
     raw_tr = path_text if isinstance(path_text, str) and path_text else (
         tail_json(live).get("tr") if live is not None else "")
     zones = saved.zones or {"no_go": [], "no_mop": [], "virtual_walls": []}
     c_grid = ({"left": saved.left, "top": saved.top, "grid": saved.grid, "runs": list(saved.carpet_runs)}
               if saved.carpet_runs else None)
+    maps = (list(saved_maps) if isinstance(saved_maps, list) and saved_maps
+            else [{"map_id": saved.map_id, "name": f"Floor 1", "selected": True}])
     return {"rooms": saved.rooms, "calibration_points": saved.calibration,
             "vacuum_position": vacuum_position(saved, live, on_dock), "charger_position": saved.charger,
             "completed_segments": completed, "pending_segments": pending,
             "path": decode_path(raw_tr), "carpets": list(saved.carpets), "carpet_grid": c_grid,
             "no_go": zones["no_go"], "no_mop": zones["no_mop"], "virtual_walls": zones["virtual_walls"],
-            "updated_at": saved.updated_at, "map_id": saved.map_id}
+            "saved_maps": maps, "updated_at": saved.updated_at, "map_id": saved.map_id}
 
 
 def vacuum_attributes(saved, live, on_dock, task_open):

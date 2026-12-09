@@ -30,7 +30,8 @@ class Forward:
     def __init__(self, broker, store, uid, model, region):
         self.broker, self.store, self.uid, self.model, self.region = broker, store, uid, model, region
         self._ids = itertools.count(1)  # inferred: ids of synthetic pushes; the integration does not match them
-        self._saved = (None, None)  # (stat key of upload /9, saved map Frame or None)
+        self._saved = (None, ())  # (stat key of upload /9, tuple of (Frame, name, matches_curr_id))
+        self._override_map_id = None  # immediate floor switch until the robot uploads a new /9
         self.live = None  # latest decodable live frame (header source for the synthetic I-frame)
         file = store.root / PATH_FILE
         self.path = file.read_text(errors="replace")[-PATH_MAX:] if file.exists() else ""
@@ -85,36 +86,71 @@ class Forward:
         except ValueError:
             return None
 
-    def saved_map(self):
-        """The first decodable mapstr[].map of upload /9 as a Frame, or None (PROTOCOL §4.5 step 3)."""
+    def select_map_id(self, map_id):
+        """Immediately switches the active saved map to `map_id` until a fresh /9 upload arrives."""
+        if type(map_id) is int:
+            self._override_map_id = map_id
+
+    def _entries(self):
+        """Cached tuple of `(Frame, display_name, matches_curr_id)` from upload /9."""
         file = self.saved_map_file()
         try:
             st = file.stat() if file else None
         except OSError:
             st = None
         if st is None:
-            return None
-        # inferred: re-read when /9 changes (a new or edited map), not only until first found
+            return ()
         key = (st.st_mtime_ns, st.st_size)
-        if self._saved[0] == key:
-            return self._saved[1]
-        found = None
-        try:
-            doc = json.loads(file.read_bytes())
-        except (OSError, ValueError):
-            doc = None
-        maps = doc.get("mapstr") if isinstance(doc, dict) else None
-        for entry in maps if isinstance(maps, list) else []:
-            blob = entry.get("map") if isinstance(entry, dict) else None
+        if self._saved[0] != key:
+            if self._saved[0] is not None:
+                self._override_map_id = None  # fresh /9 uploaded: trust its curr_id
             try:
-                found = frames.decode(blob) if isinstance(blob, str) else None
-            except ValueError:
-                continue  # inferred: "decodable" = a full frame (header and pixels), as the synthetic frame needs
-            if found is not None:
-                break
-        self._saved = (key, found)
-        log.info("saved map %s", "found" if found else "not found in upload /9")
-        return found
+                doc = json.loads(file.read_bytes())
+            except (OSError, ValueError):
+                doc = None
+            has_curr = isinstance(doc, dict) and "curr_id" in doc and doc.get("curr_id") is not None
+            curr_str = str(doc.get("curr_id")) if has_curr else None
+            maps = doc.get("mapstr") if isinstance(doc, dict) else None
+            items = []
+            for idx, entry in enumerate(maps if isinstance(maps, list) else []):
+                if not isinstance(entry, dict):
+                    continue
+                blob = entry.get("map")
+                try:
+                    frame = frames.decode(blob) if isinstance(blob, str) else None
+                except ValueError:
+                    continue
+                if frame is None:
+                    continue
+                raw_name = entry.get("name")
+                name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f"Floor {idx + 1}"
+                items.append((frame, name, has_curr and str(frame.map_id) == curr_str))
+            self._saved = (key, tuple(items))
+            log.info("saved map %s", "found" if items else "not found in upload /9")
+        return self._saved[1]
+
+    def _active_index(self, entries):
+        if not entries:
+            return None
+        if self._override_map_id is not None:
+            idx = next((i for i, (f, _, _) in enumerate(entries) if f.map_id == self._override_map_id), None)
+            if idx is not None:
+                return idx
+        idx = next((i for i, (_, _, sel) in enumerate(entries) if sel), None)
+        return 0 if idx is None else idx
+
+    def saved_map(self):
+        """The active saved map Frame of upload /9 (`curr_id`, else first decodable `mapstr[].map`), or None."""
+        entries = self._entries()
+        idx = self._active_index(entries)
+        return None if idx is None else entries[idx][0]
+
+    def saved_map_list(self):
+        """`[{"map_id": int, "name": str, "selected": bool}, ...]` for every decodable floor in upload /9."""
+        entries = self._entries()
+        active = self._active_index(entries)
+        return [{"map_id": f.map_id, "name": name, "selected": i == active}
+                for i, (f, name, _) in enumerate(entries)]
 
     def _collect(self, text):
         """PROTOCOL §4.5 step 4: append the frame tail's `tr` to the persisted path unless it already ends with it."""
