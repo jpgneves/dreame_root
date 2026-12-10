@@ -185,7 +185,7 @@ def test_vacuum_button_switch_configs(tls_files, tmp_path):
             await ha.until(lambda: f"vacuum.{P}_shadow" in by_entity(ha))
             ids = by_entity(ha)
             v = ids[f"vacuum.{P}_shadow"]
-            assert v["name"] is None and v["unique_id"] == f"mova_local_{DID}_shadow_vacuum"
+            assert v["name"] is None and v["has_entity_name"] is True and v["unique_id"] == f"mova_local_{DID}_shadow_vacuum"
             assert (v["state_topic"], v["command_topic"], v["set_fan_speed_topic"], v["send_command_topic"]) == (
                 f"{BASE}/vacuum/state", f"{BASE}/vacuum/command", f"{BASE}/vacuum/set_fan_speed",
                 f"{BASE}/vacuum/send_command")

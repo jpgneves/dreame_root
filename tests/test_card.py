@@ -170,14 +170,42 @@ def test_pure_js_helpers_runtime(tmp_path):
         }}
 
         const floors = p.normalizeSavedMaps({{
-          map_id: 7,
+          map_id: 8,
           saved_maps: [
-            {{ map_id: 7, name: "Ground Floor", selected: true }},
-            {{ map_id: 8, name: "Upstairs", selected: false }},
+            {{ map_id: 8, name: "Upstairs", selected: true }},
+            {{ map_id: 7, name: "Ground Floor", selected: false }},
           ],
-        }}, 8);
-        if (floors.maps.length !== 2 || floors.activeMapId !== 8 || !floors.switching) {{
-          throw new Error("floor selector failed: " + JSON.stringify(floors));
+        }}, 7);
+        if (floors.maps.length !== 2 || floors.maps[0].map_id !== 7 || floors.maps[1].map_id !== 8 || floors.activeMapId !== 7 || !floors.switching) {{
+          throw new Error("floor selector ordering failed: " + JSON.stringify(floors));
+        }}
+
+        // 5. Robot name resolution (config.title > entity rename > device name_by_user > custom device.name > default)
+        const mockHass = {{
+          states: {{
+            "vacuum.dreame_x60_ultra": {{ state: "docked", attributes: {{ friendly_name: "Dreame X60 Ultra" }} }},
+          }},
+          entities: {{
+            "vacuum.dreame_x60_ultra": {{ entity_id: "vacuum.dreame_x60_ultra", device_id: "dev_1", name: null }},
+          }},
+          devices: {{
+            "dev_1": {{ id: "dev_1", name: "Dreame X60 Ultra", name_by_user: "Alfred" }},
+          }},
+        }};
+        if (p.resolveRobotName({{}}, mockHass, ids) !== "Alfred") {{
+          throw new Error("expected device name_by_user Alfred, got " + p.resolveRobotName({{}}, mockHass, ids));
+        }}
+        mockHass.devices.dev_1.name_by_user = null;
+        mockHass.devices.dev_1.name = "Robbie";
+        if (p.resolveRobotName({{}}, mockHass, ids) !== "Robbie") {{
+          throw new Error("expected custom device name Robbie, got " + p.resolveRobotName({{}}, mockHass, ids));
+        }}
+        mockHass.entities["vacuum.dreame_x60_ultra"].name = "Entity Override";
+        if (p.resolveRobotName({{}}, mockHass, ids) !== "Entity Override") {{
+          throw new Error("expected entity override");
+        }}
+        if (p.resolveRobotName({{ title: "Card Title" }}, mockHass, ids) !== "Card Title") {{
+          throw new Error("expected explicit card title");
         }}
         logOut("OK");
         """,

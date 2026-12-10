@@ -316,7 +316,8 @@ class Discovery:
                     cfg[key] = value
             add("sensor", suffix, cfg, suffix in ent.EXTRA_AVAILABILITY)
         add("vacuum", "vacuum", {
-            "name": None, "state_topic": f"{base}/vacuum/state", "command_topic": f"{base}/vacuum/command",
+            "name": None, "has_entity_name": True, "state_topic": f"{base}/vacuum/state",
+            "command_topic": f"{base}/vacuum/command",
             "set_fan_speed_topic": f"{base}/vacuum/set_fan_speed", "fan_speed_list": list(ent.FAN_SPEEDS),
             "send_command_topic": f"{base}/vacuum/send_command", "json_attributes_topic": f"{base}/vacuum/attributes",
             "supported_features": ["start", "pause", "stop", "return_home", "locate", "status", "fan_speed",

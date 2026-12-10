@@ -97,9 +97,22 @@ def test_saved_map_follows_curr_id_and_instant_floor_override(tls_files, tmp_pat
             app.forward.select_map_id(7)
             assert app.forward.saved_map().map_id == 7
             assert app.forward.saved_map_list()[0]["selected"] is True
-            # When a fresh /9 arrives from the robot, its curr_id wins again
+            # When a fresh /9 arrives from the robot with mapstr rotated (newly selected map at index 0),
+            # saved_map_list() keeps a consistent button order sorted by map_id
+            rotated = json.dumps({
+                "curr_id": 8,
+                "mapstr": [
+                    {"map": to_text(raw_frame(map_id=8)), "name": "Upstairs", "angle": 0},
+                    {"map": to_text(raw_frame(map_id=7)), "name": "Ground Floor", "angle": 0},
+                ],
+            }).encode()
+            write_saved(tmp_path, rotated)
             os.utime(f, ns=(20, 20))
             assert app.forward.saved_map().map_id == 8
+            assert app.forward.saved_map_list() == [
+                {"map_id": 7, "name": "Ground Floor", "selected": False},
+                {"map_id": 8, "name": "Upstairs", "selected": True},
+            ]
     run(go())
 
 

@@ -111,8 +111,8 @@ class Forward:
             has_curr = isinstance(doc, dict) and "curr_id" in doc and doc.get("curr_id") is not None
             curr_str = str(doc.get("curr_id")) if has_curr else None
             maps = doc.get("mapstr") if isinstance(doc, dict) else None
-            items = []
-            for idx, entry in enumerate(maps if isinstance(maps, list) else []):
+            raw_items = []
+            for entry in (maps if isinstance(maps, list) else []):
                 if not isinstance(entry, dict):
                     continue
                 blob = entry.get("map")
@@ -123,8 +123,10 @@ class Forward:
                 if frame is None:
                     continue
                 raw_name = entry.get("name")
-                name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f"Floor {idx + 1}"
-                items.append((frame, name, has_curr and str(frame.map_id) == curr_str))
+                custom = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+                raw_items.append((frame, custom, has_curr and str(frame.map_id) == curr_str))
+            ranks = {f.map_id: rank + 1 for rank, (f, _, _) in enumerate(sorted(raw_items, key=lambda x: x[0].map_id))}
+            items = [(f, custom or f"Floor {ranks[f.map_id]}", sel) for f, custom, sel in raw_items]
             self._saved = (key, tuple(items))
             log.info("saved map %s", "found" if items else "not found in upload /9")
         return self._saved[1]
@@ -146,11 +148,12 @@ class Forward:
         return None if idx is None else entries[idx][0]
 
     def saved_map_list(self):
-        """`[{"map_id": int, "name": str, "selected": bool}, ...]` for every decodable floor in upload /9."""
+        """`[{"map_id": int, "name": str, "selected": bool}, ...]` sorted consistently by `map_id`."""
         entries = self._entries()
         active = self._active_index(entries)
-        return [{"map_id": f.map_id, "name": name, "selected": i == active}
-                for i, (f, name, _) in enumerate(entries)]
+        out = [{"map_id": f.map_id, "name": name, "selected": i == active}
+               for i, (f, name, _) in enumerate(entries)]
+        return sorted(out, key=lambda m: m["map_id"])
 
     def _collect(self, text):
         """PROTOCOL §4.5 step 4: append the frame tail's `tr` to the persisted path unless it already ends with it."""

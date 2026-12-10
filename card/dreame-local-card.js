@@ -11,7 +11,7 @@
  * - Responsive layout: side-by-side on wide screens, stacked on mobile; full Light/Dark Home Assistant theme support
  */
 
-const CARD_VERSION = "1.2.1";
+const CARD_VERSION = "1.2.2";
 
 // Palette from mova_local/mapimg.py (§6.6): 0 outside, 1 wall, 2 floor, 3..6 room color_index 0..3
 const MAP_PALETTE = [
@@ -46,7 +46,9 @@ function derivePrefix(config, hass) {
     return config.prefix.trim().replace(/^[a-z_]+\./, "");
   }
   if (config && typeof config.entity === "string" && config.entity.startsWith("vacuum.")) {
-    return config.entity.slice("vacuum.".length);
+    if (!hass || !hass.states || hass.states[config.entity]) {
+      return config.entity.slice("vacuum.".length);
+    }
   }
   if (hass && hass.states) {
     for (const eid of Object.keys(hass.states)) {
@@ -61,6 +63,69 @@ function derivePrefix(config, hass) {
     if (anyVac) return anyVac.slice("vacuum.".length);
   }
   return "dreame_x60_ultra";
+}
+
+const GENERIC_ROBOT_NAMES = new Set(["dreame x60 ultra", "mqtt vacuum", "vacuum"]);
+
+/**
+ * Resolves the robot display name:
+ * 1. Explicit card `config.title`
+ * 2. User-assigned entity name (`hass.entities[vacuum].name`)
+ * 3. User-assigned device name (`hass.devices[device_id].name_by_user`)
+ * 4. Custom non-default device name (`hass.devices[device_id].name`) or entity `friendly_name`
+ * 5. Non-default humanized entity prefix, else available `friendly_name` / `device.name` fallback
+ */
+function resolveRobotName(config, hass, ids) {
+  if (config && typeof config.title === "string" && config.title.trim()) {
+    return config.title.trim();
+  }
+  const vacId = ids?.vacuum;
+  const entities = hass?.entities;
+  const devices = hass?.devices;
+
+  const vacReg = vacId && entities ? entities[vacId] : null;
+  if (vacReg && typeof vacReg.name === "string" && vacReg.name.trim()) {
+    return vacReg.name.trim();
+  }
+
+  let deviceId = vacReg?.device_id || null;
+  if (!deviceId && entities && ids) {
+    for (const key of ["map", "state", "baseStatus", "battery"]) {
+      const eid = ids[key];
+      if (eid && entities[eid]?.device_id) {
+        deviceId = entities[eid].device_id;
+        break;
+      }
+    }
+  }
+  const devReg = deviceId && devices ? devices[deviceId] : null;
+  if (devReg && typeof devReg.name_by_user === "string" && devReg.name_by_user.trim()) {
+    return devReg.name_by_user.trim();
+  }
+
+  const rawFriendly = vacId ? hass?.states?.[vacId]?.attributes?.friendly_name : null;
+  const friendly = typeof rawFriendly === "string" ? rawFriendly.trim() : "";
+  const devName = devReg && typeof devReg.name === "string" ? devReg.name.trim() : "";
+
+  if (devName && !GENERIC_ROBOT_NAMES.has(devName.toLowerCase())) {
+    return devName;
+  }
+  if (friendly && !GENERIC_ROBOT_NAMES.has(friendly.toLowerCase())) {
+    return friendly;
+  }
+
+  const cleanPrefix = ids?.prefix ? ids.prefix.replace(/_shadow$/, "") : "";
+  const prefixName = cleanPrefix ? prettyKey(cleanPrefix) : "";
+  if (prefixName && prefixName !== "—" && !GENERIC_ROBOT_NAMES.has(prefixName.toLowerCase())) {
+    return prefixName;
+  }
+
+  return (
+    (friendly && friendly.toLowerCase() !== "mqtt vacuum" ? friendly : "") ||
+    devName ||
+    prefixName ||
+    "Robot Vacuum"
+  );
 }
 
 function entityIdsFor(prefix) {
@@ -672,13 +737,19 @@ function prettyKey(val) {
  */
 function normalizeSavedMaps(camAttrs, pendingMapId = null) {
   const rawList = Array.isArray(camAttrs?.saved_maps) ? camAttrs.saved_maps : [];
-  const maps = [];
+  const parsed = [];
   for (let i = 0; i < rawList.length; i++) {
     const item = rawList[i];
     if (!item || typeof item.map_id !== "number") continue;
-    const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : `Floor ${i + 1}`;
-    maps.push({ map_id: item.map_id, name, selected: Boolean(item.selected) });
+    const customName = typeof item.name === "string" && item.name.trim() ? item.name.trim() : "";
+    parsed.push({ map_id: item.map_id, customName, selected: Boolean(item.selected) });
   }
+  parsed.sort((a, b) => a.map_id - b.map_id);
+  const maps = parsed.map((m, idx) => ({
+    map_id: m.map_id,
+    name: m.customName || `Floor ${idx + 1}`,
+    selected: m.selected,
+  }));
   if (maps.length === 0 && typeof camAttrs?.map_id === "number") {
     maps.push({ map_id: camAttrs.map_id, name: "Floor 1", selected: true });
   }
@@ -1671,7 +1742,7 @@ class DreameLocalCard extends HTMLElement {
 
   _computeStateSignature(hass) {
     if (!hass || !this._ids) return "";
-    const parts = [];
+    const parts = [`title:${resolveRobotName(this._config, hass, this._ids)}`];
     for (const key of Object.keys(this._ids)) {
       if (key === "prefix") continue;
       const eid = this._ids[key];
@@ -1865,10 +1936,7 @@ class DreameLocalCard extends HTMLElement {
     const charging = this._val(ids.charging);
     const currentRoom = this._val(ids.currentRoom);
 
-    const title =
-      this._config.title ||
-      vacAttrs.friendly_name ||
-      prettyKey(ids.prefix);
+    const title = resolveRobotName(this._config, this._hass, ids);
 
     const isWashing = baseStatus === "washing" || baseStatus === "clean_add_water" || rawState === "washing";
     const isWashPaused = baseStatus === "paused" || rawState === "washing_paused";
@@ -3367,6 +3435,7 @@ class DreameLocalCard extends HTMLElement {
 
 DreameLocalCard._pure = {
   derivePrefix,
+  resolveRobotName,
   entityIdsFor,
   buildAffine,
   zoneBoxMm,
@@ -3410,6 +3479,10 @@ class DreameLocalCardEditor extends HTMLElement {
       ? Object.keys(this._hass.states).filter((k) => k.startsWith("vacuum.")).sort()
       : [];
     const curEntity = this._config.entity || (this._config.prefix ? `vacuum.${this._config.prefix}` : "");
+    const autoTitle = this._hass
+      ? resolveRobotName({ ...this._config, title: "" }, this._hass, entityIdsFor(derivePrefix(this._config, this._hass)))
+      : "Robot name";
+
     const showPath = this._config.show_path !== false;
 
     this.shadowRoot.innerHTML = `
@@ -3441,7 +3514,7 @@ class DreameLocalCardEditor extends HTMLElement {
         </label>
         <label>
           <span>Card Title (optional)</span>
-          <input id="title" type="text" placeholder="Dreame X60 Ultra" value="${escapeHtml(this._config.title || "")}" />
+          <input id="title" type="text" placeholder="${escapeHtml(autoTitle)}" value="${escapeHtml(this._config.title || "")}" />
         </label>
         <label class="row">
           <input id="show_path" type="checkbox" ${showPath ? "checked" : ""} />

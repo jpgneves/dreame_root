@@ -138,9 +138,12 @@ class MapPage:
 
     async def _map(self, ctx, req, body):
         saved, entry, built, model = self._selected()
-        out = {"map": False, "reason": None, "destructive_enabled": bool(self._destructive()),
-               "maps": [{"map_id": m["map_id"], "name": m["name"] or f"Map {m['map_id']}", "selected": m["selected"]}
-                        for m in (saved or {}).get("maps", ()) if m["map_id"] is not None]}
+        maps = sorted(
+            ({"map_id": m["map_id"], "name": m["name"] or f"Map {m['map_id']}", "selected": m["selected"]}
+             for m in (saved or {}).get("maps", ()) if m["map_id"] is not None),
+            key=lambda m: m["map_id"],
+        )
+        out = {"map": False, "reason": None, "destructive_enabled": bool(self._destructive()), "maps": maps}
         if built is None:
             out["reason"] = ("no saved map list yet (upload /9)" if saved is None else "no map is selected" if entry
                              is None else "the selected map cannot be decoded")
@@ -151,6 +154,8 @@ class MapPage:
         for rid, r in model["rooms"].items():
             b = boxes.get(rid, {})
             rooms.append({"id": r["id"], "name": r["name"], "type": r["type"], "hidden": r["hidden"],
+                          "color_index": b.get("color_index"), "material": b.get("material"),
+                          "direction": b.get("direction"),
                           **{k: b.get(k) for k in ("x0", "y0", "x1", "y1", "x", "y")}})
         out.update(map=True, map_id=entry["map_id"], name=entry["name"] or f"Map {entry['map_id']}",
                    rotation=entry["rotation"], left=built.left, top=built.top, grid=built.grid, width=built.width,
@@ -158,7 +163,8 @@ class MapPage:
                    walls=_boxes(model["walls"]), no_go=_boxes(model["no_go"]), no_mop=_boxes(model["no_mop"]),
                    charger=built.charger, robot=mapimg.vacuum_position(built, live, entities.on_dock(ctx.cache)),
                    live_frame_id=live.frame_id if live is not None else None, lists=lists(model),
-                   carpets=_carpets(model), carpet_cleanset=self._cleanset(model, entry, live),
+                   carpets=_carpets(model), detected_carpets=list(built.carpets), carpet_runs=list(built.carpet_runs),
+                   carpet_cleanset=self._cleanset(model, entry, live),
                    floor_plan=model["floor_plan"])
         if "furniture" in model:  # slice F's key (absent before F is merged); None or absent hides the section
             out["furniture"] = model["furniture"]

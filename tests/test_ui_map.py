@@ -338,25 +338,41 @@ def test_load_check_catches_a_poisoned_sample():
     assert "post" in reachable(entry, funcs)
 
 
-# ---------------------------------------------------------------- pure functions, run in node
+# ---------------------------------------------------------------- pure functions, run in node or jsc
+
+JSC_MAC = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+
+
+def run_js(tmp_path, expr):
+    """The value of `expr` evaluated after map.js in node or macOS JavaScriptCore (no DOM)."""
+    node = shutil.which("node")
+    script = tmp_path / "run.js"
+    if node is not None:
+        script.write_text(
+            "const vm = require('vm'); const fs = require('fs');\n"
+            "const ctx = {}; vm.createContext(ctx);\n"
+            f"vm.runInContext(fs.readFileSync({json.dumps(str(UI / 'map.js'))}, 'utf8') + "
+            f"';this.out = (' + {json.dumps(expr)} + ');', ctx);\n"
+            "process.stdout.write(JSON.stringify(ctx.out));\n")
+        done = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=30)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+    jsc = shutil.which("jsc") or (str(JSC_MAC) if JSC_MAC.is_file() else None)
+    if jsc is None:
+        pytest.skip("neither node nor jsc installed: this test runs the page's own functions")
+    script.write_text((UI / "map.js").read_text() + f"\nprint(JSON.stringify(({expr})));\n")
+    done = subprocess.run([jsc, str(script)], capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, done.stderr or done.stdout
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
 
 def test_coordinates_round_trip_in_node(tmp_path):
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node not installed: the coordinate test runs the page's own functions")
     g = {"left": -1000, "top": -2000, "grid": 50, "width": 80, "height": 60, "scale": 4}
-    script = tmp_path / "run.js"
-    script.write_text(
-        "const vm = require('vm'); const fs = require('fs');\n"
-        "const ctx = {}; vm.createContext(ctx);\n"
-        f"vm.runInContext(fs.readFileSync({json.dumps(str(UI / 'map.js'))}, 'utf8') + "
-        f"';const g = {json.dumps(g)}; this.out = [toPx(g, -1000, -2000), toPx(g, 0, 0), "
+    corner, origin, back, box, rounded = run_js(
+        tmp_path,
+        f"(() => {{ const g = {json.dumps(g)}; return [toPx(g, -1000, -2000), toPx(g, 0, 0), "
         "toMm(g, toPx(g, 1234, -567)), boxMm(g, toPx(g, 500, 400), toPx(g, -300, -100)), "
-        "boxMm(g, {x: 10.6, y: 20.2}, {x: 30.1, y: 5.9})];', ctx);\n"
-        "process.stdout.write(JSON.stringify(ctx.out));\n")
-    done = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=30)
-    assert done.returncode == 0, done.stderr
-    corner, origin, back, box, rounded = json.loads(done.stdout)
+        "boxMm(g, {x: 10.6, y: 20.2}, {x: 30.1, y: 5.9})]; })()")
     assert corner == {"x": 0, "y": 60 * 4}  # left/top is the image's lower-left corner (rows are flipped)
     assert origin == {"x": 1000 / 50 * 4, "y": (-2000 + 60 * 50 - 0) / 50 * 4}
     assert back == {"x": 1234, "y": -567}
@@ -364,21 +380,26 @@ def test_coordinates_round_trip_in_node(tmp_path):
     assert all(type(v) is int for v in rounded)
 
 
-def run_js(tmp_path, expr):
-    """The value of `expr` evaluated after map.js in a node vm (no DOM); skipped without node."""
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node not installed: this test runs the page's own functions")
-    script = tmp_path / "run.js"
-    script.write_text(
-        "const vm = require('vm'); const fs = require('fs');\n"
-        "const ctx = {}; vm.createContext(ctx);\n"
-        f"vm.runInContext(fs.readFileSync({json.dumps(str(UI / 'map.js'))}, 'utf8') + "
-        f"';this.out = (' + {json.dumps(expr)} + ');', ctx);\n"
-        "process.stdout.write(JSON.stringify(ctx.out));\n")
-    done = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=30)
-    assert done.returncode == 0, done.stderr
-    return json.loads(done.stdout)
+def test_direct_manipulation_geometry_helpers(tmp_path):
+    out = run_js(tmp_path, """[
+      moveBoxMm([100, 200, 500, 700], -50.4, 25.2, false),
+      moveBoxMm([500, 200, 100, 700], 10, -10, true),
+      resizeBoxMm([100, 200, 500, 700], 0, {x: 600, y: 150}, false),
+      resizeBoxMm([100, 200, 500, 700], 2, {x: 800, y: 900}, false),
+      resizeBoxMm([100, 200, 500, 700], 1, {x: 999, y: -50}, true),
+      snapWallPos(1000, 1249),
+      snapWallPos(1000, 1251),
+      snapWallPos(1000, 9000),
+      Math.round(pointToSegDist({x: 5, y: 3}, {x: 0, y: 0}, {x: 10, y: 0}))
+    ]""")
+    moved_rect, moved_line, flipped_corner, grown_corner, moved_end, snap1, snap2, snap_clamp, seg_d = out
+    assert moved_rect == [50, 225, 450, 725]
+    assert moved_line == [510, 190, 110, 690]
+    assert flipped_corner == [500, 150, 600, 700]
+    assert grown_corner == [100, 200, 800, 900]
+    assert moved_end == [100, 200, 999, -50]
+    assert snap1 == 1200 and snap2 == 1300 and snap_clamp == 6000
+    assert seg_d == 3
 
 
 def test_list_bodies_echo_kept_items_raw_in_node(tmp_path):
@@ -654,6 +675,25 @@ def test_api_map_passes_the_floor_plan(tmp_path):
     assert [r["id"] for r in fp["rooms"]] == [1, 2, 3] and fp["doors"][0]["orig"] == [3000, 800, 3000, 1600]
     json.dumps(body)
     assert get_map(page.MapPage(lambda: p3_file(tmp_path), lambda: None))[1]["floor_plan"] is None  # section hidden
+
+
+def test_api_map_exposes_saved_room_materials_and_detected_carpets(tmp_path):
+    tail = {
+        "ris": 2,
+        "seg_inf": {"1": {"type": 1, "index": 0, "material": 3}, "2": {"type": 4, "index": 0, "material": 2}},
+        "carpet_polygon": {"9": [[0, 0, 200, 0, 200, 150, 0, 150], 0, 0]},
+    }
+    fr = Frame(7, 5, ord("I"), 10, 20, 90, 40, 60, 180, 50, 3, 1, -100, -100, b"\x41\x02\x01",
+               json.dumps(tail).encode())
+    f = tmp_path / "9"
+    f.write_text(json.dumps({"curr_id": 7, "mapstr": [{"map": frames.encode(fr), "name": "Ground"}]}))
+    _, body, _ = get_map(page.MapPage(lambda: f, lambda: None))
+    by_id = {r["id"]: r for r in body["rooms"]}
+    assert by_id[1]["material"] == 1 and by_id[1]["direction"] == 90
+    assert isinstance(by_id[1]["color_index"], int)
+    assert by_id[2]["material"] == 2
+    assert any(c["kind"] == "poly" for c in body["detected_carpets"])
+    assert body["carpet_runs"] == [0, 0, 1]
 
 
 def test_wall_list_and_move_body_in_node(tmp_path):
