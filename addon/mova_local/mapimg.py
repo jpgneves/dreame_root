@@ -17,7 +17,45 @@ NO_POSE = 32767
 SCALE_MAX_PIXELS = 4_000_000
 CARPET_RUNS_MAX = 600
 PATH_POINTS_MAX = 1500
+OBSTACLES_MAX = 60
 _TR_TOKEN = re.compile(r"([MWSLl])(-?\d+),(-?\d+)")
+
+# ObstacleType code -> (human label, icon category) [T dreame/types.py:1399-1435]
+OBSTACLE_TYPES = {
+    0: ("Obstacle", "alert"),
+    128: ("Base", "dock"),
+    129: ("Scale", "scale"),
+    130: ("Thread", "cable"),
+    131: ("Cable / Wire", "cable"),
+    132: ("Toy", "toy"),
+    133: ("Shoes", "shoe"),
+    134: ("Sock", "shoe"),
+    135: ("Pet Waste", "poop"),
+    136: ("Trash Can", "trash"),
+    137: ("Fabric", "fabric"),
+    138: ("Power Strip", "cable"),
+    139: ("Liquid Stain", "stain"),
+    142: ("Obstacle", "alert"),
+    158: ("Pet", "pet"),
+    163: ("Cleaning Tool", "fabric"),
+    169: ("Detected Stain", "stain"),
+    200: ("Blocked Room", "alert"),
+    201: ("Low Furniture", "furniture"),
+    202: ("Tough Stain", "stain"),
+    204: ("Furniture Leg", "furniture"),
+    205: ("Large Debris", "debris"),
+    206: ("Dried Stain", "stain"),
+    209: ("Pet Bowl", "pet_bowl"),
+    210: ("Pet Bed", "pet_bowl"),
+    214: ("Cleaned Stain", "stain"),
+    215: ("Skipped Stain", "stain"),
+    216: ("Cleaned Stain", "stain"),
+    217: ("Cleaned Debris", "debris"),
+    225: ("Hair", "debris"),
+    226: ("Paper", "fabric"),
+    228: ("Cleaned Hair", "debris"),
+    229: ("Clutter", "alert"),
+}
 
 ROOM_TYPE_NAMES = {
     0: "Room", 1: "Living Room", 2: "Primary Bedroom", 3: "Study", 4: "Kitchen", 5: "Dining Hall",
@@ -238,6 +276,8 @@ def rooms(frame, layout):
     room, _ = decode_cells(frame.pixels, layout)
     boxes = bounds(room, w, h)
     seg_inf = tail.get("seg_inf") if isinstance(tail.get("seg_inf"), dict) else {}
+    delsr = tail.get("delsr")
+    hidden = {i for i in delsr if _int(i)} if isinstance(delsr, list) else set()
     colour = _colours(boxes, seg_inf, room, w, h)
     out = {}
     for rid in sorted(boxes):
@@ -248,6 +288,8 @@ def rooms(frame, layout):
         r = {"room_id": rid, "name": name, "type": rtype, "index": index, "color_index": colour[rid],
              "x0": left + b[0] * g, "y0": top + b[1] * g, "x1": left + b[2] * g + g, "y1": top + b[3] * g + g,
              "x": left + lx * g + g // 2, "y": top + ly * g + g // 2}
+        if rid in hidden:
+            r["hidden"] = True
         if custom:
             r["custom_name"] = custom
         mat, direction = info.get("material"), info.get("direction")
@@ -284,6 +326,40 @@ def zones_from_tail(tail):
              for i in (vw.get("line") or ()) if isinstance(vw.get("line"), list)
              and isinstance(i, list) and len(i) >= 4 and all(_num(v) for v in i[:4])]
     return {"no_go": no_go, "no_mop": no_mop, "virtual_walls": walls}
+
+
+def obstacles_from_tail(tail, cap=OBSTACLES_MAX):
+    """Sanitized AI obstacle markers `[{"x", "y", "type", "label", "icon", "confidence"}, ...]` in robot mm.
+    Never exposes file/key paths (R6); skips ignored/hidden entries (ignore 1, 2, 4)."""
+    diff = tail.get("diff") if isinstance(tail.get("diff"), dict) else {}
+    raw_list = diff.get("ai_obstacle") if "ai_obstacle" in diff else tail.get("ai_obstacle")
+    if not isinstance(raw_list, list) or not raw_list:
+        return []
+    out = []
+    for item in raw_list:
+        if not isinstance(item, list) or len(item) < 4:
+            continue
+        try:
+            x, y = float(item[0]), float(item[1])
+            kind = int(item[2])
+            prob = float(item[3])
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not (x == x and y == y and prob == prob) or abs(x) > 1_000_000 or abs(y) > 1_000_000:
+            continue
+        last = str(item[-1])
+        try:
+            ignore = int(item[18]) if len(item) > 18 else (int(last) if len(last) == 1 and last in "01234" else 0)
+        except (TypeError, ValueError):
+            ignore = 0
+        if ignore in (1, 2, 4):
+            continue
+        label, icon = OBSTACLE_TYPES.get(kind, ("Obstacle", "alert"))
+        conf = max(0, min(100, int(round(prob * 100 if prob <= 1.0 else prob))))
+        out.append({"x": round(x, 1), "y": round(y, 1), "type": kind, "label": label, "icon": icon, "confidence": conf})
+        if len(out) >= cap:
+            break
+    return out
 
 
 def carpets_from_tail(tail):
@@ -480,6 +556,7 @@ class SavedMap:
     carpets: list = ()
     carpet_runs: list = ()
     zones: dict = None
+    obstacles: list = ()
 
 
 def build(frame, layout=None, updated_at=None):
@@ -496,10 +573,11 @@ def build(frame, layout=None, updated_at=None):
     c_shapes = carpets_from_tail(tail)
     c_runs = carpet_runs(frame.pixels, frame.width, frame.height, layout)
     z_info = zones_from_tail(tail)
+    obs = obstacles_from_tail(tail)
     return SavedMap(frame.map_id, layout, left, top, frame.grid_size, frame.width, frame.height, room, attr,
                     charger, render(image, frame.width, frame.height, colour, s), s,
                     calibration(left, top, frame.grid_size, frame.height, s), updated_at,
-                    c_shapes, c_runs, z_info)
+                    c_shapes, c_runs, z_info, obs)
 
 
 def _pose(x, y, a, off=None):
@@ -541,14 +619,30 @@ def current_room(saved, pos):
     cx, cy = (x - saved.left) // saved.grid, (y - saved.top) // saved.grid
     if 0 <= cx < saved.width and 0 <= cy < saved.height:
         rid = saved.room[cy * saved.width + cx]
-        if 1 <= rid <= 63:
+        if 1 <= rid <= 63 and not saved.rooms.get(str(rid), {}).get("hidden"):
             return rid
     inside = [((r["x1"] - r["x0"]) * (r["y1"] - r["y0"]), r["room_id"]) for r in saved.rooms.values()
-              if r["x0"] <= x < r["x1"] and r["y0"] <= y < r["y1"]]
+              if not r.get("hidden") and r["x0"] <= x < r["x1"] and r["y0"] <= y < r["y1"]]
     return min(inside)[1] if inside else None
 
 
-def camera_attributes(saved, live, on_dock, task_open, path_text=None, saved_maps=None):
+def live_obstacles_for_map(live, map_id):
+    """Obstacles from `live` frame tail when `live` belongs to `map_id` (or omits `curid`), else None."""
+    if live is None:
+        return None
+    tail = tail_json(live)
+    if not tail:
+        return None
+    curid = tail.get("curid")
+    if curid is not None and str(curid) != str(map_id):
+        return None
+    diff = tail.get("diff") if isinstance(tail.get("diff"), dict) else {}
+    if "ai_obstacle" not in diff and "ai_obstacle" not in tail:
+        return None
+    return obstacles_from_tail(tail)
+
+
+def camera_attributes(saved, live, on_dock, task_open, path_text=None, saved_maps=None, obstacles=None):
     completed, pending = segments(live, task_open)
     raw_tr = path_text if isinstance(path_text, str) and path_text else (
         tail_json(live).get("tr") if live is not None else "")
@@ -557,12 +651,15 @@ def camera_attributes(saved, live, on_dock, task_open, path_text=None, saved_map
               if saved.carpet_runs else None)
     maps = (list(saved_maps) if isinstance(saved_maps, list) and saved_maps
             else [{"map_id": saved.map_id, "name": f"Floor 1", "selected": True}])
+    obs = obstacles if isinstance(obstacles, list) else live_obstacles_for_map(live, saved.map_id)
+    if obs is None:
+        obs = list(saved.obstacles)
     return {"rooms": saved.rooms, "calibration_points": saved.calibration,
             "vacuum_position": vacuum_position(saved, live, on_dock), "charger_position": saved.charger,
             "completed_segments": completed, "pending_segments": pending,
             "path": decode_path(raw_tr), "carpets": list(saved.carpets), "carpet_grid": c_grid,
             "no_go": zones["no_go"], "no_mop": zones["no_mop"], "virtual_walls": zones["virtual_walls"],
-            "saved_maps": maps, "updated_at": saved.updated_at, "map_id": saved.map_id}
+            "obstacles": obs, "saved_maps": maps, "updated_at": saved.updated_at, "map_id": saved.map_id}
 
 
 def vacuum_attributes(saved, live, on_dock, task_open):

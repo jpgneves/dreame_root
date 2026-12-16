@@ -399,15 +399,43 @@ class Discovery:
                 out[f"{base}/switch/auto_mount_mop/attributes"] = _json(attributes)
         return out
 
+    def _live_obstacles(self, saved, live):
+        """Sanitized obstacles from `self.ctx.map` (merged I+P frames) or `live` when belonging to `saved.map_id`."""
+        model = getattr(self.ctx, "map", None)
+        if isinstance(model, dict) and model.get("obstacles") is not None:
+            raw_tail = model.get("raw") if isinstance(model.get("raw"), dict) else {}
+            live_tail = mapimg.tail_json(live) if live is not None else {}
+            curid = live_tail.get("curid", raw_tail.get("curid"))
+            if curid is None or str(curid) == str(saved.map_id):
+                out = []
+                for o in model["obstacles"]:
+                    if not isinstance(o, dict) or o.get("ignore") in (1, 2, 4):
+                        continue
+                    label, icon = mapimg.OBSTACLE_TYPES.get(o.get("type"), ("Obstacle", "alert"))
+                    out.append({"x": round(float(o["x"]), 1), "y": round(float(o["y"]), 1),
+                                "type": o["type"], "label": label, "icon": icon,
+                                "confidence": max(0, min(100, int(o.get("possibility", 0))))})
+                    if len(out) >= mapimg.OBSTACLES_MAX:
+                        break
+                return out
+        return mapimg.live_obstacles_for_map(live, saved.map_id)
+
     def _map_states(self, base, c, out):
         """Camera image, attributes and availability into out; returns (room under the robot, vacuum segments)."""
         saved, live = self.saved(), self.forward.live if self.forward is not None else None
         dock, task = ent.on_dock(c), ent.task_open(c)
-        if self._task_was_open is False and task and self.forward is not None and hasattr(self.forward, "clear_path"):
+        mid_wash = ent.washing(c) or ent.washing_paused(c)
+        idle_ready = bool(dock and not task and not mid_wash)
+        if self._task_was_open is False and task and getattr(self, "_was_idle_ready", False) \
+                and self.forward is not None and hasattr(self.forward, "clear_path"):
             fresh_tr = mapimg.tail_json(live).get("tr") if live is not None and live is not self._last_live_frame else ""
             self.forward.clear_path()
             if isinstance(fresh_tr, str) and fresh_tr and hasattr(self.forward, "_set_path"):
                 self.forward._set_path(fresh_tr)
+        if idle_ready:
+            self._was_idle_ready = True
+        elif task:
+            self._was_idle_ready = False
         self._task_was_open = task
         self._last_live_frame = live
         room, segments = None, NO_SEGMENTS
@@ -418,8 +446,9 @@ class Discovery:
             segments = mapimg.vacuum_attributes(saved, live, dock, task)
             path_text = getattr(self.forward, "path", "") if self.forward is not None else ""
             saved_maps = self.forward.saved_map_list() if hasattr(self.forward, "saved_map_list") else None
+            obstacles = self._live_obstacles(saved, live)
             out[f"{base}/camera/map/attributes"] = _json(
-                mapimg.camera_attributes(saved, live, dock, task, path_text, saved_maps))
+                mapimg.camera_attributes(saved, live, dock, task, path_text, saved_maps, obstacles))
             if len(saved.png) <= IMAGE_MAX:  # the session's sent-dedupe publishes it again only when the bytes change
                 out[f"{base}/camera/map/image"] = saved.png
                 out[f"{base}/avail/map"] = b"online"

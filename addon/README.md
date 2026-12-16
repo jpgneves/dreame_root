@@ -1,12 +1,12 @@
-# MOVA Local (Home Assistant add-on)
+# Dreame Local (Home Assistant App)
 
-MOVA Local stands in for the MOVA cloud on your own network. It runs the MQTT broker your robot connects to, the plain HTTP server that takes the robot's map and photo uploads, and (optional) the hub for real-time video. Home Assistant entities come over MQTT discovery. The HTTPS API for the Tasshack integration is off unless you turn `integration_api` on.
+Dreame Local stands in for the Dreame / MOVA cloud on your own network. It runs the TLS MQTT broker your robot connects to, the plain HTTP server that receives the robot's map and photo uploads, the Ingress **Map Studio** and setup checks, automatic **Lovelace Card** provisioning (`custom:dreame-local-card`), and (optionally) the built-in P2P hub for real-time video. Home Assistant entities are published automatically over MQTT discovery.
 
 ## Install
 
-1. In Home Assistant, open Settings > Add-ons > Add-on store.
-2. Open the menu (three dots), choose Repositories, and add `https://github.com/JustAnotherPU/mova-local-ha`.
-3. Find MOVA Local in the store and install it. Home Assistant builds it on your machine, which takes a few minutes.
+1. In Home Assistant, open Settings > Apps (Add-ons) > App Store.
+2. Open the menu (three dots), choose Repositories, and add `https://github.com/jpgneves/dreame_root`.
+3. Find **Dreame Local** in the store and install it. Home Assistant builds it on your machine, which takes a few minutes.
 
 ## What you must bring
 
@@ -21,13 +21,13 @@ The add-on mounts `/ssl` read-only. Without the two files it starts in setup mod
 
 Point these names at your Home Assistant host's IP address (`<HA_IP>`) in your local DNS, exact names only:
 
-- `<SHARD>.mt.<REGION>.iot.mova-tech.com` (robot MQTT, port 19974)
-- `<REGION>.iot.mova-tech.com` (integration API, port 13267; only with `integration_api` on)
+- `<SHARD>.mt.<REGION>.<iot_domain>` — e.g. `1000.mt.eu.iot.dreame.tech`, `10000.mt.eu.iot.dreame.tech`, `90000.mt.eu.iot.dreame.tech` for Dreame (`broker_port: 19973`), or `<SHARD>.mt.<REGION>.iot.mova-tech.com` for MOVA (`broker_port: 19974`)
+- `<REGION>.<iot_domain>` (integration API, port 13267; only with `integration_api` on)
 - for real-time video: the names in VIDEO.md §5.3 (the SDK's MQTT name holds your `tx_product_key` in lower case, three STUN names, one gateway name)
 
-Then make the robot use that DNS server (a router or DHCP setting). With `dns: on` the add-on answers these names itself on `<HA_IP>` port 53 (UDP) and refuses every other name; send only the robot, or only these names, to it. It is not a resolver for the house.
+Then make the robot use that DNS server (a router or DHCP setting). With `dns: on` the app answers these names itself on `<HA_IP>` port 53 (UDP) and refuses every other name; send only the robot, or only these names, to it. It is not a resolver for the house.
 
-Do not rewrite `*.dreame.tech`. Other Dreame devices in the house may still need the real Dreame cloud. To go back to the vendor cloud (firmware update, re-pairing), turn the overrides off and power-cycle the robot.
+Rewrite only the exact MQTT shard hostnames (never a blanket `*.dreame.tech` wildcard if other Dreame devices in the house still use the vendor cloud). To go back to the vendor cloud (firmware update, re-pairing), turn the overrides off and power-cycle the robot.
 
 ## Block the robot's internet access
 

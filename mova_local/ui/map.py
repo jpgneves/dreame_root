@@ -157,6 +157,7 @@ class MapPage:
                           "color_index": b.get("color_index"), "material": b.get("material"),
                           "direction": b.get("direction"),
                           **{k: b.get(k) for k in ("x0", "y0", "x1", "y1", "x", "y")}})
+        live_obs = mapimg.live_obstacles_for_map(live, entry["map_id"])
         out.update(map=True, map_id=entry["map_id"], name=entry["name"] or f"Map {entry['map_id']}",
                    rotation=entry["rotation"], left=built.left, top=built.top, grid=built.grid, width=built.width,
                    height=built.height, scale=built.scale, rooms=rooms, room_types=ROOM_TYPES,
@@ -164,6 +165,7 @@ class MapPage:
                    charger=built.charger, robot=mapimg.vacuum_position(built, live, entities.on_dock(ctx.cache)),
                    live_frame_id=live.frame_id if live is not None else None, lists=lists(model),
                    carpets=_carpets(model), detected_carpets=list(built.carpets), carpet_runs=list(built.carpet_runs),
+                   obstacles=live_obs if live_obs is not None else list(built.obstacles),
                    carpet_cleanset=self._cleanset(model, entry, live),
                    floor_plan=model["floor_plan"])
         if "furniture" in model:  # slice F's key (absent before F is merged); None or absent hides the section

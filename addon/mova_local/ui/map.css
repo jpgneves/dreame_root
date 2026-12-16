@@ -640,6 +640,13 @@ input[type="number"] {
 .robot { fill: var(--robot); stroke: #ffffff; stroke-width: 2.2; }
 .robot-heading { stroke: #ffffff; stroke-width: 2.2; stroke-linecap: round; }
 .dock { fill: #334155; stroke: #ffffff; stroke-width: 2; }
+.obstacle-pin { fill: #f59e0b; stroke: #ffffff; stroke-width: 2; cursor: help; }
+
+.x-gate-card {
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+}
 
 /* ---- Viewport Footer & Legend ---- */
 .viewport-footer {

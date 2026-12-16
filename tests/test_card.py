@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from mova_local import card_install, commands, discovery, entities, mapimg, station, tasks
+from mova_local import card_install, commands, discovery, entities, mapimg, settings, station, tasks
 
 ROOT = Path(__file__).resolve().parent.parent
 CARD_JS = ROOT / "card" / "dreame-local-card.js"
@@ -44,6 +44,7 @@ def test_palette_matches_mapimg():
 def test_entity_suffixes_exist_in_backend():
     known_sensors = set(entities.SENSORS) | set(discovery.SENSORS)
     known_selects = set(entities.SELECTS)
+    known_numbers = set(settings.NUMBERS)
     known_buttons = set(entities.BUTTONS) | set(discovery.BUTTONS) | {"clear_warning"}
 
     for domain, suffix in re.findall(r'id\("(\w+)",\s*"(\w+)"\)', JS_TEXT):
@@ -51,6 +52,8 @@ def test_entity_suffixes_exist_in_backend():
             assert suffix in known_sensors, f"unknown sensor suffix: {suffix}"
         elif domain == "select":
             assert suffix in known_selects, f"unknown select suffix: {suffix}"
+        elif domain == "number":
+            assert suffix in known_numbers, f"unknown number suffix: {suffix}"
         elif domain == "button":
             assert suffix in known_buttons, f"unknown button suffix: {suffix}"
         elif domain == "binary_sensor":
@@ -107,6 +110,21 @@ def test_pure_js_helpers_runtime(tmp_path):
         if (ids.selfCleanBtn !== "button.dreame_x60_ultra_self_clean") throw new Error("bad selfCleanBtn");
         if (ids.suction !== "select.dreame_x60_ultra_suction_level") throw new Error("bad suction");
         if (ids.humidity !== "select.dreame_x60_ultra_mop_pad_humidity") throw new Error("bad humidity");
+        if (ids.wetness !== "number.dreame_x60_ultra_wetness_level") throw new Error("bad wetness: " + ids.wetness);
+
+        // Fine-grained 1..32 mop wetness classification
+        if (p.describeWetnessLevel(1).band !== "slightly_dry" || p.describeWetnessLevel(5).band !== "slightly_dry") {{
+          throw new Error("bad slightly_dry band");
+        }}
+        if (p.describeWetnessLevel(6).band !== "moist" || p.describeWetnessLevel(22).summary !== "22 / 32 · Moist") {{
+          throw new Error("bad moist band");
+        }}
+        if (p.describeWetnessLevel(27).band !== "wet" || p.describeWetnessLevel(32).band !== "wet") {{
+          throw new Error("bad wet band");
+        }}
+        if (p.describeWetnessLevel(NaN, "wet").level !== 27 || p.describeWetnessLevel(99).level !== 32) {{
+          throw new Error("bad wetness fallback/clamp");
+        }}
 
         // 2. Affine calibration round-trip
         const aff = p.buildAffine({json.dumps(cal)});
@@ -206,6 +224,32 @@ def test_pure_js_helpers_runtime(tmp_path):
         }}
         if (p.resolveRobotName({{ title: "Card Title" }}, mockHass, ids) !== "Card Title") {{
           throw new Error("expected explicit card title");
+        }}
+
+        // 6. Hidden rooms (`hidden: true`) are masked out of pixels, orphan walls, crop, and room list
+        const segHidden = p.segmentRoomsFromRgba(rgba, 10, 10, {{
+          "1": {{ room_id: 1, name: "Kitchen", material: 2, color_index: 0, x0: 2, y0: 7, x1: 4, y1: 2, x: 3, y: 4 }},
+          "2": {{ room_id: 2, name: "Ghost Room", hidden: true, color_index: 1, x0: 6, y0: 7, x1: 8, y1: 2, x: 7, y: 4 }},
+        }}, idAff);
+        if (segHidden.rooms.length !== 1 || segHidden.rooms[0].id !== 1) {{
+          throw new Error("hidden room should be excluded from rooms: " + JSON.stringify(segHidden.rooms));
+        }}
+        if (segHidden.grid[4 * 10 + 7] !== 0) {{
+          throw new Error("hidden room pixels should be masked to 0 (outside)");
+        }}
+
+        // 7. AI obstacle pins normalization
+        const obsPins = p.normalizeObstacles(
+          [
+            {{ x: 100, y: -200, type: 131, label: "Cable / Wire", icon: "cable", confidence: 91 }},
+            {{ x: 100, y: -200, type: 131, label: "Cable / Wire", icon: "cable", confidence: 91 }},
+            {{ x: 400, y: 100, type: 158, label: "Pet", icon: "pet", confidence: 88 }},
+          ],
+          aff,
+          {{ x: 0, y: 0, w: 500, h: 500 }}
+        );
+        if (obsPins.length !== 2 || obsPins[0].icon !== "cable" || obsPins[1].icon !== "pet") {{
+          throw new Error("obstacle pins normalization failed: " + JSON.stringify(obsPins));
         }}
         logOut("OK");
         """,

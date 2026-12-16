@@ -9,6 +9,7 @@ import dataclasses
 import itertools
 import json
 import logging
+import re
 import time
 
 from . import frames
@@ -17,6 +18,57 @@ log = logging.getLogger(__name__)
 
 PATH_FILE = "map_path.txt"  # RULES §2
 PATH_MAX = 30000  # PROTOCOL §4.5 step 4: keep the last 30,000 characters
+_TR_TOKEN = re.compile(r"([MWSLl])(-?\d+),(-?\d+)")
+
+
+def trim_path(text, cap=PATH_MAX):
+    """Trims `text` to at most `cap` chars while preserving an absolute `[SWM]x,y` anchor at the front
+    whenever relative `L` tokens are trimmed, so `mapimg.decode_path` never loses `(cx, cy)` and drops to `[]`."""
+    if len(text) <= cap:
+        return text
+    cur_mode = "S"
+    cx = cy = 0
+    have_pos = False
+    for m in _TR_TOKEN.finditer(text):
+        op, x, y = m.group(1), int(m.group(2)), int(m.group(3))
+        start = m.start()
+        rem = len(text) - start
+        if op in ("S", "W", "M") and rem <= cap:
+            return text[start:]
+        if op in ("L", "l") and have_pos:
+            nx, ny = (cx + x, cy + y) if op == "L" else (x, y)
+            anchor = f"{cur_mode}{nx},{ny}"
+            after = m.end()
+            if len(anchor) + (len(text) - after) <= cap:
+                return anchor + text[after:]
+        if op in ("S", "W", "M"):
+            cur_mode, cx, cy, have_pos = op, x, y, True
+        elif op == "l":
+            cx, cy, have_pos = x, y, True
+        elif op == "L" and have_pos:
+            cx += x
+            cy += y
+    return text[-cap:]
+
+
+def merge_path(existing, incoming, is_iframe=False, cap=PATH_MAX):
+    """Merges incoming `tr` frame data with `existing` without duplicating full `I`-frame snapshots."""
+    if not incoming:
+        return existing
+    if not existing:
+        return trim_path(incoming, cap)
+    if existing.endswith(incoming):
+        return existing
+    if incoming.startswith(existing):
+        return trim_path(incoming, cap)
+    if is_iframe and incoming[:1] in ("S", "W", "M"):
+        if existing.startswith(incoming):
+            return existing
+        m_in = _TR_TOKEN.match(incoming)
+        m_ex = _TR_TOKEN.match(existing)
+        if m_in and m_ex and m_in.group(0) == m_ex.group(0):
+            return trim_path(incoming, cap)
+    return trim_path(existing + incoming, cap)
 
 # inferred (stub): saved-map pixel -> frame-map pixel. The spec gives only "the low 6 bits are the room id"
 # for saved maps [unverified] (PROTOCOL §7) and p >> 2 = room 1..60, 61 unknown, 62 floor, 63 wall for frame
@@ -156,15 +208,17 @@ class Forward:
         return sorted(out, key=lambda m: m["map_id"])
 
     def _collect(self, text):
-        """PROTOCOL §4.5 step 4: append the frame tail's `tr` to the persisted path unless it already ends with it."""
+        """PROTOCOL §4.5 step 4: merge the frame tail's `tr` into the persisted path without duplicating I-frames."""
         try:
             frame = frames.decode(text)
         except ValueError:
             return
         self.live = frame
         tr = _tail(frame).get("tr")  # inferred: padding around the JSON tail is tolerated
-        if isinstance(tr, str) and tr and not self.path.endswith(tr):
-            self._set_path((self.path + tr)[-PATH_MAX:])
+        if isinstance(tr, str) and tr:
+            merged = merge_path(self.path, tr, is_iframe=(frame.frame_type == ord("I")), cap=PATH_MAX)
+            if merged != self.path:
+                self._set_path(merged)
 
     def synthetic_iframe(self, now=None):
         """A saved-map I-frame the integration accepts as the current map (HA-INTEGRATION §5.2), or None.

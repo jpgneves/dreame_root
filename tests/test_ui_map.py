@@ -33,8 +33,8 @@ W_ROUTES = {("POST", "/api/map/request")}
 # Slice F's furniture route (mapedit.py, merged into p3-w after this branch was cut): {map_id, add?, move?, remove?}
 F_ROUTES = {("POST", "/api/mapedit/furniture")}
 X_PREFIX = "/api/mapedit/x/"
-# Ingress class X routes that take no typed name: x/multi_floor takes exactly {"on": bool} (mapedit._multi_floor)
-NO_CONFIRM_X = {X_PREFIX + "multi_floor"}
+# Ingress class X routes that take no typed name: x/multi_floor and x/destructive take exactly {"on": bool}
+NO_CONFIRM_X = {X_PREFIX + "multi_floor", X_PREFIX + "destructive"}
 
 
 def known_routes(tmp_path):
@@ -198,7 +198,8 @@ def test_page_uses_the_class_r_routes_it_offers(tmp_path):
     assert {"/api/mapvault", "/api/mapvault/backup", "/api/rooms", "/api/rooms/settings", "/api/rooms/order",
             "/api/rooms/floor", "/api/map", "/api/map/image", "/api/map/request"} <= used
     x = {p for p in used if p.startswith(X_PREFIX)}
-    assert x == {X_PREFIX + n for n in ("merge", "split", "delete", "temp", "restore", "mapping", "multi_floor")}
+    assert x == {X_PREFIX + n for n in ("merge", "split", "delete", "temp", "restore", "mapping", "multi_floor",
+                                        "destructive")}
 
 
 def test_page_uses_the_phase3_routes(tmp_path):
@@ -219,7 +220,7 @@ def test_every_ingress_write_is_a_class_x_route_with_its_own_guard(tmp_path):
     classes = route_classes(tmp_path)
     ingress = {p for (m, p) in set(calls()) if classes.get((m, p)) == "ingress"}
     assert ingress == {X_PREFIX + n for n in ("merge", "split", "delete", "temp", "restore", "mapping",
-                                             "multi_floor")} | {"/api/shortcuts/delete"}
+                                             "multi_floor", "destructive")} | {"/api/shortcuts/delete"}
 
 
 def test_order_clear_is_never_referenced():
@@ -236,11 +237,12 @@ def test_posts_send_json():
 
 def test_x_calls_go_through_xsend_which_sends_the_typed_name():
     funcs = functions()
-    x_calls = re.findall(r'(?<![\w.])(\w+)\(\s*"api/mapedit/x/(?!multi_floor")', JS)
+    x_calls = re.findall(r'(?<![\w.])(\w+)\(\s*"api/mapedit/x/(?!multi_floor"|destructive")', JS)
     assert x_calls and set(x_calls) == {"xSend"}
-    # the one carve-out: x/multi_floor takes exactly {on: bool} (a confirm key would be refused with 400)
-    mf = re.findall(r'post\("api/mapedit/x/multi_floor", (\{[^}]*\})\)', JS)
-    assert sorted(mf) == ["{on: false}", "{on: true}"]
+    # the two boolean ingress switches take exactly {on: bool} (a confirm key would be refused with 400)
+    for sw in ("multi_floor", "destructive"):
+        calls_sw = re.findall(rf'post\("api/mapedit/x/{sw}", (\{{[^}}]*\}})\)', JS)
+        assert sorted(calls_sw) == ["{on: false}", "{on: true}"], sw
     assert {"/" + p for p in re.findall(r'"(api/mapedit/x/[^"]*)"', JS)} - {
         X_PREFIX + n for n in ("merge", "split", "delete", "temp", "restore", "mapping")} == NO_CONFIRM_X
     body = funcs["xSend"]
@@ -266,7 +268,7 @@ def test_shortcut_delete_sends_the_typed_name_untrimmed():
     assert re.search(r'confirm:\s*\$\("sc-delete-confirm"\)\.value\b', body) and "trim" not in body
     # outside the x-panel fieldset: shortcut delete and multi-floor are not behind map_destructive
     panel = HTML[HTML.index('<fieldset id="x-panel"'):HTML.index("</fieldset>")]
-    for ident in ("sc-delete", "mf-on", "mf-off"):
+    for ident in ("sc-delete", "mf-on", "mf-off", "x-on", "x-off"):
         assert f'id="{ident}"' in HTML and f'id="{ident}"' not in panel, ident
 
 
@@ -694,6 +696,22 @@ def test_api_map_exposes_saved_room_materials_and_detected_carpets(tmp_path):
     assert by_id[2]["material"] == 2
     assert any(c["kind"] == "poly" for c in body["detected_carpets"])
     assert body["carpet_runs"] == [0, 0, 1]
+
+
+def test_destructive_toggle_route_persists_in_setup_json(tmp_path):
+    from mova_local import config, onboard
+    store = Store(tmp_path)
+    edit = mapedit.MapEdit(None, store, Vault(store), lambda: None, lambda: None, "192.0.2.1", 1,
+                           destructive_enabled=False)
+    route, peer = edit.routes[("POST", "/api/mapedit/x/destructive")]
+    assert peer == "ingress"
+    status, res, _ = asyncio.run(route(ctx(), None, {"on": True}))
+    assert status == 200 and res == {"ok": True, "destructive_enabled": True} and edit.destructive_enabled is True
+    applied = onboard.apply(config.Config(), store)
+    assert applied.map_destructive is True
+    status, res, _ = asyncio.run(route(ctx(), None, {"on": False}))
+    assert status == 200 and res == {"ok": True, "destructive_enabled": False} and edit.destructive_enabled is False
+    assert onboard.apply(config.Config(), store).map_destructive is False
 
 
 def test_wall_list_and_move_body_in_node(tmp_path):

@@ -246,8 +246,12 @@ async function post(path, body) {
 // ---------------------------------------------------------------- state and UI helpers
 
 const SUCTION = ["Quiet", "Standard", "Turbo", "Max"];
-const WATER = {1: "Low", 2: "Medium", 3: "High"};
-const WETNESS = [[5, "Low"], [16, "Medium"], [27, "High"]];
+function wetLabel(n) {
+  const band = n <= 5 ? "Slightly Dry" : n <= 26 ? "Moist" : "Wet";
+  const tag = (n === 5 || n === 16 || n === 27) ? ", preset" : "";
+  return n + " / 32 (" + band + tag + ")";
+}
+const WETNESS = Array.from({length: 32}, (v, i) => [i + 1, wetLabel(i + 1)]);
 const MATERIAL = {0: "None", 1: "Wood", 2: "Tile"};
 const MODES = [[0, "Vacuum"], [1, "Mop"], [2, "Vacuum and mop"]];
 const CLEAN_TYPES = [[0, "Vacuum"], [1, "Mop"], [2, "Vacuum and mop"], [3, "Mop after vacuum"]];
@@ -1227,6 +1231,21 @@ function renderOverlay() {
 
   if (S.splitLine) shape(svg, m, "split", S.splitLine, 0, "split", "Room split line", null, isSel("split", null, 0));
 
+  for (const ob of m.obstacles || []) {
+    if (typeof ob.x !== "number" || typeof ob.y !== "number") continue;
+    const p = toPx(m, ob.x, ob.y);
+    const pin = svgEl("circle", "obstacle-pin");
+    pin.setAttribute("cx", p.x);
+    pin.setAttribute("cy", p.y);
+    pin.setAttribute("r", fs * 0.44);
+    const t = svgEl("title");
+    t.textContent = (ob.label || "Obstacle") + (ob.confidence ? " (" + ob.confidence + "%)" : "");
+    pin.append(t);
+    svg.append(pin);
+    const bang = label(svg, m, ob.x, ob.y, "!", "active-label");
+    bang.setAttribute("font-size", fs * 0.62);
+  }
+
   for (const [pose, cls, text] of [[m.charger, "dock", "Dock"], [m.robot, "robot", "Robot"]]) {
     if (!pose) continue;
     const p = toPx(m, pose.x, pose.y), rad = cls === "robot" ? fs * 0.62 : fs * 0.52;
@@ -1612,11 +1631,14 @@ function renderRooms() {
     td = el("td");
     if (info && info.map) {
       td.append(el("span", "room-section-label", "Custom Suction & Mopping"));
+      const curWet = (typeof set.water === "number" && set.water >= 1 && set.water <= 32)
+        ? set.water
+        : ({1: 5, 2: 16, 3: 27}[set.water_level] || "");
       row = el("div", "row");
       row.append(
         select("mo-" + r.id, "Mode for " + name, [["", "Mode..."], ...MODES], set.mode),
         select("su-" + r.id, "Suction for " + name, [["", "Suction..."], ...SUCTION.map((t, i) => [i, t])], set.suction),
-        select("wa-" + r.id, "Water for " + name, [["", "Water..."], ...Object.entries(WATER)], set.water_level),
+        select("wt-" + r.id, "Mop humidity for " + name, [["", "Humidity..."], ...WETNESS], curWet),
         select("ti-" + r.id, "Passes for " + name, [["", "Passes..."], [1, "1 pass"], [2, "2 passes"], [3, "3 passes"]], set.times),
         button("Save Cleaning", "room-settings", {room: r.id}, "Save cleaning settings of " + name, "btn-primary"));
       const adv = el("details", "sub-details");
@@ -1712,9 +1734,12 @@ function fill(id, options) {
 function renderX() {
   const on = !!(S.map && S.map.destructive_enabled === true);
   $("x-panel").disabled = !on;
+  $("x-on").hidden = on;
+  $("x-off").hidden = !on;
+  $("x-state").className = on ? "note callout-note" : "warn";
   $("x-state").textContent = on
-    ? "Ready: automatic pre-edit backup enabled. Robot must be docked and idle."
-    : "Off: turn on the map_destructive option to use these. A backup of the map is taken before each one, and a vault archive can be restored.";
+    ? "Unlocked: automatic pre-edit backup enabled. Robot must be docked and idle."
+    : "Locked: click Enable below (or turn on the map_destructive option) to unlock Split, Merge & Recovery. A backup of the map is taken before each one.";
   const visible = rooms().filter(r => !r.hidden).map(r => [r.id, r.name]);
   fill("x-merge-a", visible);
   const box = $("x-merge-rooms"), kept = keepValues(box);
@@ -2680,7 +2705,7 @@ async function doRoomOrder(b) {
 
 async function doRoomSettings(b) {
   const id = Number(b.dataset.room), body = {room: id};
-  for (const [key, prefix] of [["suction", "su-"], ["water", "wa-"], ["times", "ti-"], ["mode", "mo-"], ["route", "ro-"],
+  for (const [key, prefix] of [["suction", "su-"], ["wetness", "wt-"], ["times", "ti-"], ["mode", "mo-"], ["route", "ro-"],
                                ["mop_water", "mw-"], ["mop_effect", "me-"], ["mop_temp", "mt-"]]) {
     const v = int(prefix + id);
     if (v !== null) body[key] = v;
@@ -2906,6 +2931,16 @@ async function doMultiFloorOff() {
   await doMultiFloorRead();
 }
 
+async function doDestructiveOn() {
+  await after(await post("api/mapedit/x/destructive", {on: true}),
+    "Structural edits unlocked. Draw a split line or pick rooms to merge.", false, false);
+}
+
+async function doDestructiveOff() {
+  await after(await post("api/mapedit/x/destructive", {on: false}),
+    "Structural edits locked.", false, false);
+}
+
 // ---------------------------------------------------------------- destructive edits (class X)
 
 async function freshFrame() {
@@ -3009,6 +3044,8 @@ const CLICKS = {
   "map-select-btn": doSelectTopMap,
   "map-rename-btn": doRenameMap,
   "map-rotate-btn": doRotateMap,
+  "x-on": doDestructiveOn,
+  "x-off": doDestructiveOff,
   "x-merge": doMerge,
   "x-split": doSplit,
   "x-delete": doDelete,

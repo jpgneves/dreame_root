@@ -707,6 +707,7 @@ class MapEdit:
             ("POST", x + "restore"): (_route(self._x_restore), "ingress"),
             ("POST", x + "mapping"): (_route(self._x_mapping), "ingress"),
             ("POST", x + "multi_floor"): (_route(self._multi_floor), "ingress"),
+            ("POST", x + "destructive"): (_route(self._destructive), "ingress"),
         }
         self.send_commands = {"selected_map": self._command(self._select),
                               "map_rotation": self._command(self._map_rotate)}
@@ -1152,3 +1153,19 @@ class MapEdit:
             self.guard.revoke(*ticket)
         log.info("multi-floor maps set %s", "on" if body["on"] else "off")
         return {"result": _check(reply)}
+
+    async def _destructive(self, ctx, body):
+        """Toggle structural/destructive map edits from HA Ingress and persist in setup.json."""
+        _keys(body, ("on",))
+        _need(type(body["on"]) is bool, "on must be true or false")
+        setup_path = self.store.root / guard_mod.SETUP_FILE
+        if setup_path.exists():
+            current = self.store.read_json(guard_mod.SETUP_FILE)
+            _need(isinstance(current, dict), "setup.json cannot be read", 409)
+        else:
+            current = {}
+        current["map_destructive"] = body["on"]
+        self.store.write_atomic(guard_mod.SETUP_FILE, _compact(current).encode())
+        self.destructive_enabled = body["on"]
+        log.info("destructive map edits set %s", "on" if body["on"] else "off")
+        return {"destructive_enabled": self.destructive_enabled}

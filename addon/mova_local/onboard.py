@@ -91,7 +91,8 @@ PEM_MAX = 64 * 1024  # inferred: a server chain is a few KiB
 DATED = ("expired", "not_yet_valid")  # D2 step 2: expiry is shown, not refused; the robot is the real test
 TX = ("tx_product_key", "tx_device_name", "tx_device_secret")
 # D1: groups taken as a whole from the option or from setup.json
-GROUPS = (("advertise_host",), ("device_ip",), ("camera_pin",), ("dns",), ("tls_cert_file", "tls_key_file"), TX)
+GROUPS = (("advertise_host",), ("device_ip",), ("camera_pin",), ("dns",), ("map_destructive",),
+          ("tls_cert_file", "tls_key_file"), TX)
 PIN = re.compile(r"[0-9]{4,12}")  # inferred: the vendor app's camera PIN is numeric
 PK_CHARS = string.ascii_uppercase + string.digits
 PK_LEN, DN_BYTES, SECRET_BYTES = 10, 6, 16  # D4 step 3; secret 16 bytes = the stock tx licence (Q4 live 05/12); DN = 12 lower-case hex [inferred], within guard.TX_ID
@@ -128,6 +129,8 @@ def _defaults():
 
 
 def _valid(name, value):
+    if name == "map_destructive":
+        return type(value) is bool
     return value in ("off", "on") if name == "dns" else isinstance(value, str)
 
 

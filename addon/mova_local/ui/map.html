@@ -336,8 +336,14 @@
         </div>
       </div>
 
-      <p id="x-state" class="warn">Off: turn on the map_destructive option to use these. A backup of the map
-        is taken before each one, and a vault archive can be restored.</p>
+      <div class="x-gate-card">
+        <p id="x-state" class="warn">Off: turn on the map_destructive option to use these. A backup of the map
+          is taken before each one, and a vault archive can be restored.</p>
+        <div class="row">
+          <button type="button" id="x-on" class="btn-primary">Enable Split, Merge &amp; Recovery</button>
+          <button type="button" id="x-off" class="btn-subtle" hidden>Lock Structural Edits</button>
+        </div>
+      </div>
 
       <fieldset id="x-panel" class="x-fieldset" disabled>
         <legend class="sr-only">Structural and destructive edits requiring typed confirmation</legend>

@@ -157,3 +157,26 @@ def test_other_action_keeps_the_path(tls_files, tmp_path):
             await task
             assert app.forward.path == "M9,9"
     run(go())
+
+
+def test_merge_and_trim_path_prevent_iframe_duplication_and_preserve_relative_anchor():
+    from mova_local import mapimg
+    from mova_local.forward import merge_path, trim_path
+
+    # 1. Incremental P-frames followed by a full-snapshot I-frame do not double-concatenate
+    p = ""
+    p = merge_path(p, "S100,200L50,0", is_iframe=False)
+    p = merge_path(p, "L0,80", is_iframe=False)
+    assert p == "S100,200L50,0L0,80"
+    p = merge_path(p, "S100,200L50,0L0,80L-30,10", is_iframe=True)
+    assert p == "S100,200L50,0L0,80L-30,10"
+
+    # 2. When a long relative-L trajectory exceeds cap, trimming synthesizes an exact absolute anchor
+    # so decode_path never loses `have_pos` and never drops to []!
+    long_tr = "S100,200" + "".join("L10,5" for _ in range(12))
+    trimmed = trim_path(long_tr, cap=28)
+    assert len(trimmed) <= 28
+    decoded = mapimg.decode_path(trimmed)
+    assert decoded and decoded[0][0] == "S"
+    # Final coordinate of S100,200 + 12 * (10, 5) is (220, 260)
+    assert (decoded[0][-2], decoded[0][-1]) == (220, 260)

@@ -378,7 +378,7 @@ def test_camera_vacuum_and_sensor_attributes():
     a1 = mapimg.camera_attributes(m, f1, on_dock=False, task_open=True)
     assert set(a1) == {"rooms", "calibration_points", "vacuum_position", "charger_position",
                        "completed_segments", "pending_segments", "path", "carpets", "carpet_grid",
-                       "no_go", "no_mop", "virtual_walls", "saved_maps", "updated_at", "map_id"}
+                       "no_go", "no_mop", "virtual_walls", "obstacles", "saved_maps", "updated_at", "map_id"}
     assert a1["saved_maps"] == [{"map_id": 3, "name": "Floor 1", "selected": True}]
     assert a1["completed_segments"] == [A_ID] and a1["pending_segments"] == [B_ID] and a1["map_id"] == 3
     assert a1["path"] == [["S", -900, -400, -800, -400, -800, -300]]
@@ -443,3 +443,31 @@ def test_carpets_and_zones_from_tail():
     assert attrs["virtual_walls"] == [[-500, -500, 500, -500]]
     kinds = [c["kind"] for c in attrs["carpets"]]
     assert kinds == ["ellipse", "rect", "poly"]  # 3rd addcpt masked by nocpt
+
+
+def test_hidden_rooms_and_sanitized_obstacles():
+    tail = {
+        "seg_inf": seg_inf_default(),
+        "delsr": [B_ID],
+        "diff": {
+            "ai_obstacle": [
+                ["120.5", "-80.2", "131", "0.92", "1001", "ali_dreame/secret/path.jpg", "aes_key"],
+                ["50", "60", "158", "0.85", "1002", "", "", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "1"],
+                ["-200", "300", "135", "0.98"],
+            ]
+        },
+    }
+    m = mapimg.build(make_frame("A", tail=tail), "A")
+    assert m.rooms[str(B_ID)].get("hidden") is True
+    assert "hidden" not in m.rooms[str(A_ID)]
+    # current_room ignores hidden rooms
+    b_room = m.rooms[str(B_ID)]
+    assert mapimg.current_room(m, {"x": b_room["x"], "y": b_room["y"], "a": 0}) is None
+
+    attrs = mapimg.camera_attributes(m, None, on_dock=True, task_open=False)
+    obs = attrs["obstacles"]
+    # Second entry had ignore=1 (manually ignored) -> filtered out; no secret file/key leaked
+    assert len(obs) == 2
+    assert obs[0] == {"x": 120.5, "y": -80.2, "type": 131, "label": "Cable / Wire", "icon": "cable", "confidence": 92}
+    assert obs[1] == {"x": -200.0, "y": 300.0, "type": 135, "label": "Pet Waste", "icon": "poop", "confidence": 98}
+    assert "secret" not in json.dumps(attrs) and "aes_key" not in json.dumps(attrs)

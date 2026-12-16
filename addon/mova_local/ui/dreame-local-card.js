@@ -11,7 +11,7 @@
  * - Responsive layout: side-by-side on wide screens, stacked on mobile; full Light/Dark Home Assistant theme support
  */
 
-const CARD_VERSION = "1.2.2";
+const CARD_VERSION = "1.2.3";
 
 // Palette from mova_local/mapimg.py (§6.6): 0 outside, 1 wall, 2 floor, 3..6 room color_index 0..3
 const MAP_PALETTE = [
@@ -160,6 +160,7 @@ function entityIdsFor(prefix) {
     cleaningMode: id("select", "cleaning_mode"),
     suction: id("select", "suction_level"),
     humidity: id("select", "mop_pad_humidity"),
+    wetness: id("number", "wetness_level"),
     mopTemp: id("select", "mop_temperature"),
     route: id("select", "cleaning_route"),
     selfCleanBtn: id("button", "self_clean"),
@@ -620,10 +621,13 @@ function segmentRoomsFromRgba(rgba, width, height, roomsObj, affine, floorOverri
   }
 
   const roomList = [];
+  const hiddenIds = new Set();
   if (roomsObj && typeof roomsObj === "object" && affine) {
     for (const key of Object.keys(roomsObj)) {
       const r = roomsObj[key];
       if (!r || typeof r.room_id !== "number" || r.room_id < 1 || r.room_id > 63) continue;
+      const isHidden = Boolean(r.hidden);
+      if (isHidden) hiddenIds.add(r.room_id);
       const tl = affine.toPx(r.x0, r.y1);
       const br = affine.toPx(r.x1, r.y0);
       const seed = affine.toPx(r.x, r.y);
@@ -631,6 +635,7 @@ function segmentRoomsFromRgba(rgba, width, height, roomsObj, affine, floorOverri
       roomList.push({
         id: r.room_id,
         name: r.name || `Room ${r.room_id}`,
+        hidden: isHidden,
         type: typeof r.type === "number" ? r.type : 0,
         iconKind: roomIconKind(r.type, r.name),
         floorMaterial: floor.material,
@@ -713,6 +718,56 @@ function segmentRoomsFromRgba(rgba, width, height, roomsObj, affine, floorOverri
     }
   }
 
+  // Pass 3: mask out hidden rooms (`delsr`) and orphan ghost walls, then tighten crop bounds
+  let visibleRooms = roomList;
+  if (hiddenIds.size > 0) {
+    for (let i = 0; i < n; i++) {
+      if (hiddenIds.has(grid[i])) grid[i] = 0;
+    }
+    const orphanWalls = [];
+    for (let y = 0; y < height; y++) {
+      const rowOff = y * width;
+      for (let x = 0; x < width; x++) {
+        const idx = rowOff + x;
+        if (grid[idx] !== 255) continue;
+        let touchesVisible = false;
+        for (let dy = -1; dy <= 1 && !touchesVisible; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= height) continue;
+          const nRow = ny * width;
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= width) continue;
+            const v = grid[nRow + nx];
+            if (v >= 1 && v <= 254) {
+              touchesVisible = true;
+              break;
+            }
+          }
+        }
+        if (!touchesVisible) orphanWalls.push(idx);
+      }
+    }
+    for (let i = 0; i < orphanWalls.length; i++) grid[orphanWalls[i]] = 0;
+
+    minX = width; minY = height; maxX = -1; maxY = -1;
+    for (let y = 0; y < height; y++) {
+      const rowOff = y * width;
+      for (let x = 0; x < width; x++) {
+        if (grid[rowOff + x] !== 0) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX < minX) {
+      minX = 0; minY = 0; maxX = Math.max(0, width - 1); maxY = Math.max(0, height - 1);
+    }
+    visibleRooms = roomList.filter((rm) => !rm.hidden);
+  }
+
   const pad = 12;
   const crop = {
     x: Math.max(0, minX - pad),
@@ -721,7 +776,7 @@ function segmentRoomsFromRgba(rgba, width, height, roomsObj, affine, floorOverri
     h: Math.min(height, maxY + pad + 1) - Math.max(0, minY - pad),
   };
 
-  return { grid, width, height, crop, rooms: roomList };
+  return { grid, width, height, crop, rooms: visibleRooms };
 }
 
 function prettyKey(val) {
@@ -767,6 +822,77 @@ function normalizeSavedMaps(camAttrs, pendingMapId = null) {
     }
   }
   return { maps, activeMapId, switching };
+}
+
+function obstacleColor(iconKind) {
+  switch (iconKind) {
+    case "poop":
+      return "#dc2626";
+    case "pet":
+    case "pet_bowl":
+      return "#8b5cf6";
+    case "stain":
+      return "#0284c7";
+    case "cable":
+      return "#ea580c";
+    default:
+      return "#d97706";
+  }
+}
+
+/**
+ * Normalizes `camera.<P>_map.attributes.obstacles` into cropped SVG pin descriptors.
+ */
+function normalizeObstacles(rawObstacles, affine, crop) {
+  if (!Array.isArray(rawObstacles) || !rawObstacles.length || !affine || !crop) return [];
+  const out = [];
+  for (const ob of rawObstacles) {
+    if (!ob || typeof ob.x !== "number" || typeof ob.y !== "number" || !Number.isFinite(ob.x) || !Number.isFinite(ob.y)) {
+      continue;
+    }
+    const p = affine.toPx(ob.x, ob.y);
+    const cx = p.x - crop.x;
+    const cy = p.y - crop.y;
+    if (cx < -16 || cy < -16 || cx > crop.w + 16 || cy > crop.h + 16) continue;
+    if (out.some((e) => Math.hypot(e.cx - cx, e.cy - cy) < 3.2 && e.type === ob.type)) continue;
+    const icon = typeof ob.icon === "string" && ob.icon ? ob.icon : "alert";
+    const label = typeof ob.label === "string" && ob.label.trim() ? ob.label.trim() : "Obstacle";
+    const confidence = typeof ob.confidence === "number" && ob.confidence > 0 ? Math.round(ob.confidence) : null;
+    out.push({
+      cx,
+      cy,
+      type: ob.type ?? 0,
+      icon,
+      label,
+      confidence,
+      color: obstacleColor(icon),
+    });
+  }
+  return out;
+}
+
+// Compact vector obstacle icons drawn inside a [-5..5, -5..5] coordinate box
+function obstacleIconSvgPath(kind) {
+  switch (kind) {
+    case "cable":
+      return `<path d="M-1.2,-4.2 L-3,0.4 H0.4 L-1,4.2 L3,-0.6 H-0.4 Z" fill="currentColor"/>`;
+    case "pet":
+      return `<circle cx="-2.6" cy="-1.6" r="1.05" fill="currentColor"/><circle cx="-0.9" cy="-3.1" r="1.05" fill="currentColor"/><circle cx="1.1" cy="-3.1" r="1.05" fill="currentColor"/><circle cx="2.7" cy="-1.6" r="1.05" fill="currentColor"/><path d="M0,-0.4 C-2.2,-0.4 -3.2,1.4 -2.3,2.8 C-1.6,3.8 -0.6,3.4 0,3.4 C0.6,3.4 1.6,3.8 2.3,2.8 C3.2,1.4 2.2,-0.4 0,-0.4 Z" fill="currentColor"/>`;
+    case "pet_bowl":
+      return `<path d="M-3.4,-1.2 H3.4 L4.4,2.8 H-4.4 Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><ellipse cx="0" cy="-1.2" rx="3.4" ry="1" fill="currentColor"/>`;
+    case "stain":
+      return `<path d="M0,-4.1 C0,-4.1 3.3,-0.3 3.3,1.6 A3.3,3.3 0 1,1 -3.3,1.6 C-3.3,-0.3 0,-4.1 0,-4.1 Z" fill="currentColor"/>`;
+    case "shoe":
+      return `<path d="M-3.8,-1.8 V2.4 H4.1 V0.7 C2.2,0.6 0.8,-0.2 -0.3,-1.8 Z" fill="currentColor"/>`;
+    case "poop":
+      return `<path d="M0,-4 L4.2,3.4 H-4.2 Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><line x1="0" y1="-1.3" x2="0" y2="1.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="0" cy="2.4" r="0.7" fill="currentColor"/>`;
+    case "scale":
+      return `<rect x="-3.5" y="-3.5" width="7" height="7" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M-1.8,-1.3 A2.2,2.2 0 0,1 1.8,-1.3 M0,-0.5 L1.1,-1.8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>`;
+    case "trash":
+      return `<path d="M-3,-2 H3 L2.4,3.6 H-2.4 Z M-3.6,-2 H3.6 M-1.3,-3.3 H1.3" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>`;
+    default:
+      return `<line x1="0" y1="-3.1" x2="0" y2="0.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="0" cy="2.9" r="0.95" fill="currentColor"/>`;
+  }
 }
 
 function escapeHtml(str) {
@@ -823,6 +949,32 @@ const HUMIDITY_OPTS = [
   { key: "moist", label: "Moist", icon: "mdi:water" },
   { key: "wet", label: "Wet", icon: "mdi:water-plus" },
 ];
+
+const WETNESS_PRESETS = [
+  { level: 5, band: "slightly_dry", label: "Slightly Dry · 5", icon: "mdi:water-outline" },
+  { level: 16, band: "moist", label: "Moist · 16", icon: "mdi:water" },
+  { level: 27, band: "wet", label: "Wet · 27", icon: "mdi:water-plus" },
+];
+
+/**
+ * Classifies Dreame's fine-grained 1..32 mop wetness level into its band
+ * (1..5 -> slightly_dry, 6..26 -> moist, 27..32 -> wet; matching entities.py:460).
+ */
+function describeWetnessLevel(level, fallbackKey = null) {
+  let n = Number(level);
+  if (!Number.isFinite(n) || n < 1) {
+    n = fallbackKey === "slightly_dry" ? 5 : fallbackKey === "wet" ? 27 : 16;
+  }
+  n = Math.max(1, Math.min(32, Math.round(n)));
+  const band = n <= 5 ? "slightly_dry" : n <= 26 ? "moist" : "wet";
+  const bandLabel = band === "slightly_dry" ? "Slightly Dry" : band === "wet" ? "Wet" : "Moist";
+  return {
+    level: n,
+    band,
+    bandLabel,
+    summary: `${n} / 32 · ${bandLabel}`,
+  };
+}
 
 const MODE_OPTS = [
   { key: "sweeping", label: "Vacuum", icon: "mdi:fan" },
@@ -1258,6 +1410,143 @@ const STYLES = `
     flex-shrink: 0;
   }
 
+  /* Fine-grained 1..32 Mop Humidity slider + quick presets */
+  .wet-control {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .wet-slider-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 10px;
+    background: rgba(127, 127, 127, 0.1);
+  }
+  .wet-step-btn {
+    width: 26px;
+    height: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 7px;
+    background: var(--dlc-surface);
+    border: 1px solid var(--dlc-border);
+    color: var(--dlc-text);
+    font-size: 0.95rem;
+    font-weight: 700;
+    line-height: 1;
+    flex-shrink: 0;
+    transition: border-color 0.14s ease, color 0.14s ease;
+  }
+  .wet-step-btn:not(:disabled):hover {
+    border-color: var(--dlc-accent);
+    color: var(--dlc-accent);
+  }
+  .wet-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 6px;
+    margin: 0 2px;
+    border-radius: 999px;
+    background: linear-gradient(
+      to right,
+      var(--dlc-accent) 0%,
+      var(--dlc-accent) var(--wet-pct, 48%),
+      rgba(127, 127, 127, 0.25) var(--wet-pct, 48%),
+      rgba(127, 127, 127, 0.25) 100%
+    );
+    outline: none;
+    cursor: pointer;
+  }
+  .wet-slider:disabled {
+    cursor: not-allowed;
+  }
+  .wet-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--dlc-surface);
+    border: 2.5px solid var(--dlc-accent);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
+    cursor: pointer;
+    transition: transform 0.12s ease;
+  }
+  .wet-slider:not(:disabled)::-webkit-slider-thumb:hover {
+    transform: scale(1.08);
+  }
+  .wet-slider::-moz-range-thumb {
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: var(--dlc-surface);
+    border: 2.5px solid var(--dlc-accent);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
+    cursor: pointer;
+  }
+  .wet-presets .seg-btn.exact {
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14), inset 0 0 0 1px color-mix(in srgb, var(--dlc-accent) 42%, transparent);
+  }
+
+  /* Pending robot confirmation banner & inline button spinners */
+  @keyframes dlc-spin {
+    to { transform: rotate(360deg); }
+  }
+  .spin-ring {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 2px solid color-mix(in srgb, currentColor 26%, transparent);
+    border-top-color: currentColor;
+    animation: dlc-spin 0.72s linear infinite;
+    flex-shrink: 0;
+  }
+  .spin-ring.sm {
+    width: 10px;
+    height: 10px;
+    border-width: 1.7px;
+  }
+  .pending-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 11px;
+    border-radius: 10px;
+    background: var(--dlc-accent-soft);
+    border: 1px solid color-mix(in srgb, var(--dlc-accent) 36%, var(--dlc-border));
+    color: var(--dlc-accent);
+    font-size: 0.76rem;
+    font-weight: 600;
+    line-height: 1.25;
+  }
+  .ctrl-pending {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--dlc-accent);
+    font-weight: 650;
+  }
+  .t-btn.is-pending,
+  .s-btn.is-pending,
+  .floor-btn.switching {
+    border-color: var(--dlc-accent);
+  }
+  .seg-btn.is-pending {
+    background: var(--dlc-surface);
+    color: var(--dlc-accent);
+    font-weight: 650;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14), inset 0 0 0 1.5px var(--dlc-accent);
+  }
+  .action-pill.is-pending {
+    opacity: 0.92;
+  }
+
   /* Map container (normal flex column flow: controls never overlap each other or the floorplan) */
   .map-box {
     position: relative;
@@ -1502,6 +1791,11 @@ const STYLES = `
     border: none;
     background: #0ea5e9;
   }
+  .swatch.obstacle {
+    border-radius: 999px;
+    border: 1.5px solid #fff;
+    background: #d97706;
+  }
 
   @keyframes dlc-ring {
     0% { transform: scale(0.8); opacity: 0.9; }
@@ -1673,8 +1967,11 @@ class DreameLocalCard extends HTMLElement {
     this._showPath = true;
     this._pendingMapId = null;
 
-    // Live position breadcrumb trail (fallback when backend `path` is empty, and smooth bridge)
+    // Live position breadcrumb trail & cached path (prevents path flicker across partial updates)
     this._liveTrail = []; // [{x, y}] in robot mm
+    this._cachedPath = [];
+    this._cachedPathMapId = null;
+    this._renderedObstacles = [];
     this._wasActiveTask = false;
 
     // Zoom & pan
@@ -1689,6 +1986,14 @@ class DreameLocalCard extends HTMLElement {
     this._mapData = null; // {rgba, width, height, grid, crop, rooms, carpetMask}
     this._affine = null;
     this._toastTimer = null;
+
+    // Fine-grained 1..32 wetness slider interaction guard & optimistic hold
+    this._draggingWetness = false;
+    this._pendingLeftRender = false;
+    this._optimisticWetness = null;
+
+    // In-flight user commands waiting for robot confirmation over MQTT
+    this._pendingOps = new Map();
   }
 
   setConfig(config) {
@@ -1716,13 +2021,70 @@ class DreameLocalCard extends HTMLElement {
     this._ensureDom();
     this._ids = entityIdsFor(derivePrefix(this._config, hass));
 
+    const clearedPending = this._prunePending();
     const sig = this._computeStateSignature(hass);
-    if (sig !== this._lastSig) {
+    if (sig !== this._lastSig || clearedPending) {
       this._lastSig = sig;
       this._updateLiveTrail();
       this._renderLeftPanel();
       this._syncMapEntity();
     }
+  }
+
+  _setPending(key, spec) {
+    const prev = this._pendingOps.get(key);
+    if (prev?.timer) clearTimeout(prev.timer);
+    const timeoutMs = spec.timeoutMs || 10000;
+    const timer = setTimeout(() => {
+      this._pendingOps.delete(key);
+      this._refreshPendingUi();
+    }, timeoutMs);
+    this._pendingOps.set(key, {
+      ...spec,
+      startedAt: Date.now(),
+      timer,
+    });
+    this._refreshPendingUi();
+  }
+
+  _clearPending(key) {
+    const prev = this._pendingOps.get(key);
+    if (!prev) return;
+    if (prev.timer) clearTimeout(prev.timer);
+    this._pendingOps.delete(key);
+  }
+
+  _prunePending() {
+    if (!this._pendingOps.size || !this._hass || !this._ids) return false;
+    let changed = false;
+    for (const [key, entry] of this._pendingOps.entries()) {
+      let done = false;
+      try {
+        done = Boolean(entry.check && entry.check());
+      } catch (_err) {
+        done = false;
+      }
+      if (done) {
+        if (entry.timer) clearTimeout(entry.timer);
+        this._pendingOps.delete(key);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  _latestPending() {
+    let latest = null;
+    for (const entry of this._pendingOps.values()) {
+      if (!latest || entry.startedAt >= latest.startedAt) latest = entry;
+    }
+    return latest;
+  }
+
+  _refreshPendingUi() {
+    this._renderLeftPanel();
+    this._renderMapHud();
+    this._renderMapBars();
   }
 
   _st(eid) {
@@ -1751,6 +2113,8 @@ class DreameLocalCard extends HTMLElement {
         parts.push(`${key}:-`);
       } else if (key === "map" || key === "vacuum" || key === "error" || key === "problem") {
         parts.push(`${key}:${st.state}:${st.last_updated}:${JSON.stringify(st.attributes)}`);
+      } else if (key === "humidity") {
+        parts.push(`${key}:${st.state}:${st.attributes?.value ?? ""}`);
       } else {
         parts.push(`${key}:${st.state}`);
       }
@@ -1758,17 +2122,57 @@ class DreameLocalCard extends HTMLElement {
     return parts.join("|");
   }
 
+  _isTaskSessionActive() {
+    if (!this._hass || !this._ids) return false;
+    const vacState = this._st(this._ids.vacuum)?.state || "unavailable";
+    const baseSt = this._val(this._ids.baseStatus) || "idle";
+    return (
+      vacState === "cleaning" ||
+      vacState === "returning" ||
+      vacState === "paused" ||
+      baseSt === "washing" ||
+      baseSt === "clean_add_water" ||
+      baseSt === "paused"
+    );
+  }
+
+  _effectivePath(camAttrs) {
+    if (Array.isArray(camAttrs?.path) && camAttrs.path.length > 0) {
+      return camAttrs.path;
+    }
+    if (
+      this._isTaskSessionActive() &&
+      this._cachedPath.length > 0 &&
+      (this._cachedPathMapId === null || camAttrs?.map_id === this._cachedPathMapId)
+    ) {
+      return this._cachedPath;
+    }
+    return [];
+  }
+
   _updateLiveTrail() {
     if (!this._hass || !this._ids) return;
-    const vacState = this._st(this._ids.vacuum)?.state || "unavailable";
-    const active = vacState === "cleaning" || vacState === "returning" || vacState === "paused";
-    if (active && !this._wasActiveTask) {
+    const camAttrs = this._st(this._ids.map)?.attributes;
+    const mapId = camAttrs?.map_id ?? null;
+    if (mapId !== null && this._cachedPathMapId !== null && mapId !== this._cachedPathMapId) {
+      this._cachedPath = [];
       this._liveTrail = [];
     }
+    const active = this._isTaskSessionActive();
+    if (active && !this._wasActiveTask) {
+      this._liveTrail = [];
+      if (!Array.isArray(camAttrs?.path) || camAttrs.path.length === 0) {
+        this._cachedPath = [];
+      }
+    }
     this._wasActiveTask = active;
+    if (Array.isArray(camAttrs?.path) && camAttrs.path.length > 0) {
+      this._cachedPath = camAttrs.path;
+      this._cachedPathMapId = mapId;
+    }
     if (!active) return;
 
-    const vp = this._st(this._ids.map)?.attributes?.vacuum_position;
+    const vp = camAttrs?.vacuum_position;
     if (vp && typeof vp.x === "number" && typeof vp.y === "number") {
       const last = this._liveTrail[this._liveTrail.length - 1];
       if (!last || Math.hypot(vp.x - last.x, vp.y - last.y) >= 40) {
@@ -1862,6 +2266,35 @@ class DreameLocalCard extends HTMLElement {
     this._toastEl = this.shadowRoot.getElementById("toast");
 
     this._leftEl.addEventListener("click", (e) => this._onLeftClick(e));
+    this._leftEl.addEventListener("pointerdown", (e) => {
+      if (e.target?.id === "dlc-wet-slider") this._draggingWetness = true;
+    });
+    this._leftEl.addEventListener("input", (e) => {
+      if (e.target?.id === "dlc-wet-slider") {
+        this._draggingWetness = true;
+        this._previewWetnessUi(Number(e.target.value));
+      }
+    });
+    this._leftEl.addEventListener("change", (e) => {
+      if (e.target?.id === "dlc-wet-slider") {
+        const next = Number(e.target.value);
+        this._draggingWetness = false;
+        this._commitWetness(next);
+        if (this._pendingLeftRender) {
+          this._pendingLeftRender = false;
+          this._renderLeftPanel();
+        }
+      }
+    });
+    this._leftEl.addEventListener("pointercancel", () => {
+      if (this._draggingWetness) {
+        this._draggingWetness = false;
+        if (this._pendingLeftRender) {
+          this._pendingLeftRender = false;
+          this._renderLeftPanel();
+        }
+      }
+    });
     this._mapTopEl.addEventListener("click", (e) => this._onMapBarClick(e));
     this._mapHudEl.addEventListener("click", (e) => this._onMapBarClick(e));
     this._mapHudEl.addEventListener("change", (e) => this._onFloorSelectChange(e));
@@ -1909,9 +2342,104 @@ class DreameLocalCard extends HTMLElement {
     if (label) this._toast(label);
   }
 
+  _selectLabelFor(eid) {
+    if (!this._ids) return "Setting";
+    const ids = this._ids;
+    if (eid === ids.suction) return "Vacuum Strength";
+    if (eid === ids.cleaningMode) return "Mode";
+    if (eid === ids.cleangenius) return "CleanGenius";
+    if (eid === ids.humidity) return "Mop Humidity";
+    if (eid === ids.mopTemp) return "Mop Temp";
+    if (eid === ids.route) return "Route";
+    return "Setting";
+  }
+
   _selectOption(eid, option) {
     if (!this._isAvail(eid)) return;
+    const rawCur = this._val(eid);
+    const normCur = rawCur === "silent" ? "quiet" : rawCur;
     this._call("select", "select_option", { entity_id: eid, option });
+    if (normCur !== option) {
+      this._setPending(`select:${eid}`, {
+        label: `${this._selectLabelFor(eid)} → ${prettyKey(option)}`,
+        targetVal: option,
+        check: () => {
+          const v = this._val(eid);
+          return (v === "silent" ? "quiet" : v) === option;
+        },
+      });
+    }
+  }
+
+  _setNumber(eid, value) {
+    if (!this._isAvail(eid)) return;
+    this._call("number", "set_value", { entity_id: eid, value });
+  }
+
+  _currentWetnessLevel(ids, humidityVal) {
+    const rawEntityVal = Number(this._val(ids.wetness));
+    const attrVal = Number(this._st(ids.humidity)?.attributes?.value);
+    const live = Number.isFinite(rawEntityVal) && rawEntityVal >= 1
+      ? rawEntityVal
+      : Number.isFinite(attrVal) && attrVal >= 1
+      ? attrVal
+      : NaN;
+
+    if (this._optimisticWetness) {
+      if (live === this._optimisticWetness.value || Date.now() >= this._optimisticWetness.until) {
+        this._optimisticWetness = null;
+      } else {
+        return this._optimisticWetness.value;
+      }
+    }
+    return describeWetnessLevel(live, humidityVal).level;
+  }
+
+  _previewWetnessUi(rawLevel) {
+    if (!this._leftEl) return;
+    const info = describeWetnessLevel(rawLevel);
+    const pct = `${(((info.level - 1) / 31) * 100).toFixed(1)}%`;
+    const slider = this._leftEl.querySelector("#dlc-wet-slider");
+    if (slider) {
+      slider.value = String(info.level);
+      slider.style.setProperty("--wet-pct", pct);
+    }
+    const readout = this._leftEl.querySelector("#dlc-wet-readout");
+    if (readout) readout.textContent = info.summary;
+    const decBtn = this._leftEl.querySelector('button[data-wet-step="-1"]');
+    const incBtn = this._leftEl.querySelector('button[data-wet-step="1"]');
+    if (decBtn) decBtn.disabled = info.level <= 1;
+    if (incBtn) incBtn.disabled = info.level >= 32;
+    this._leftEl.querySelectorAll("button[data-wet-val]").forEach((b) => {
+      const presetLv = Number(b.dataset.wetVal);
+      const presetBand = describeWetnessLevel(presetLv).band;
+      b.classList.toggle("active", presetBand === info.band);
+      b.classList.toggle("exact", presetLv === info.level);
+    });
+  }
+
+  _commitWetness(rawLevel) {
+    if (!this._ids) return;
+    const ids = this._ids;
+    if (!this._isAvail(ids.wetness)) return;
+    const info = describeWetnessLevel(rawLevel);
+    const curEntity = Number(this._val(ids.wetness));
+    const curAttr = Number(this._st(ids.humidity)?.attributes?.value);
+    const live = Number.isFinite(curEntity) && curEntity >= 1 ? curEntity : curAttr;
+    this._optimisticWetness = { value: info.level, until: Date.now() + 10000 };
+    this._previewWetnessUi(info.level);
+    this._setNumber(ids.wetness, info.level);
+    if (live !== info.level) {
+      this._setPending("wetness", {
+        label: `Mop Humidity → ${info.summary}`,
+        targetVal: info.level,
+        check: () => {
+          const eVal = Number(this._val(ids.wetness));
+          const aVal = Number(this._st(ids.humidity)?.attributes?.value);
+          return eVal === info.level || aVal === info.level;
+        },
+      });
+    }
   }
 
   _sendVacCommand(command, params) {
@@ -1926,6 +2454,10 @@ class DreameLocalCard extends HTMLElement {
 
   _renderLeftPanel() {
     if (!this._leftEl || !this._hass || !this._ids) return;
+    if (this._draggingWetness) {
+      this._pendingLeftRender = true;
+      return;
+    }
     const ids = this._ids;
     const vac = this._st(ids.vacuum);
     const vacState = vac?.state || "unavailable";
@@ -2008,26 +2540,29 @@ class DreameLocalCard extends HTMLElement {
     // Transport bar
     const vacOnline = vac && vacState !== "unavailable";
     const startLabel = isPaused || isWashPaused ? "Resume" : "Clean All";
+    const hasPend = (k) => this._pendingOps.has(k);
+    const tIcon = (act, icon) =>
+      hasPend(`act:${act}`) ? `<span class="spin-ring sm"></span>` : `<ha-icon icon="${icon}"></ha-icon>`;
     const transportHtml = `
       <div class="transport">
-        <button class="t-btn ${!isCleaning ? "primary" : ""}" data-act="vac-start" ${!vacOnline || isCleaning ? "disabled" : ""}>
-          <ha-icon icon="mdi:play"></ha-icon>
+        <button class="t-btn ${!isCleaning ? "primary" : ""} ${hasPend("act:vac-start") ? "is-pending" : ""}" data-act="vac-start" ${!vacOnline || isCleaning ? "disabled" : ""}>
+          ${tIcon("vac-start", "mdi:play")}
           <span>${startLabel}</span>
         </button>
-        <button class="t-btn" data-act="vac-pause" ${!vacOnline || (!isCleaning && !isWashing && !isReturning) ? "disabled" : ""}>
-          <ha-icon icon="mdi:pause"></ha-icon>
+        <button class="t-btn ${hasPend("act:vac-pause") ? "is-pending" : ""}" data-act="vac-pause" ${!vacOnline || (!isCleaning && !isWashing && !isReturning) ? "disabled" : ""}>
+          ${tIcon("vac-pause", "mdi:pause")}
           <span>Pause</span>
         </button>
-        <button class="t-btn" data-act="vac-stop" ${!vacOnline || (vacState === "docked" && !isWashing && !isWashPaused && !isDrying) ? "disabled" : ""}>
-          <ha-icon icon="mdi:stop"></ha-icon>
+        <button class="t-btn ${hasPend("act:vac-stop") ? "is-pending" : ""}" data-act="vac-stop" ${!vacOnline || (vacState === "docked" && !isWashing && !isWashPaused && !isDrying) ? "disabled" : ""}>
+          ${tIcon("vac-stop", "mdi:stop")}
           <span>Stop</span>
         </button>
-        <button class="t-btn" data-act="vac-dock" ${!vacOnline || vacState === "docked" || isReturning ? "disabled" : ""}>
-          <ha-icon icon="mdi:home-import-outline"></ha-icon>
+        <button class="t-btn ${hasPend("act:vac-dock") ? "is-pending" : ""}" data-act="vac-dock" ${!vacOnline || vacState === "docked" || isReturning ? "disabled" : ""}>
+          ${tIcon("vac-dock", "mdi:home-import-outline")}
           <span>Dock</span>
         </button>
-        <button class="t-btn" data-act="vac-locate" ${!vacOnline ? "disabled" : ""}>
-          <ha-icon icon="mdi:map-marker-radius"></ha-icon>
+        <button class="t-btn ${hasPend("act:vac-locate") ? "is-pending" : ""}" data-act="vac-locate" ${!vacOnline ? "disabled" : ""}>
+          ${tIcon("vac-locate", "mdi:map-marker-radius")}
           <span>Locate</span>
         </button>
       </div>
@@ -2044,30 +2579,30 @@ class DreameLocalCard extends HTMLElement {
     let washControlsHtml = "";
     if (isWashing) {
       washControlsHtml = `
-        <button class="s-btn highlight" data-act="self-clean" ${!selfCleanAvail ? "disabled" : ""}>
-          <ha-icon icon="mdi:pause-circle-outline"></ha-icon>
+        <button class="s-btn highlight ${hasPend("act:self-clean") ? "is-pending" : ""}" data-act="self-clean" ${!selfCleanAvail ? "disabled" : ""}>
+          ${tIcon("self-clean", "mdi:pause-circle-outline")}
           <span>Pause Wash</span>
         </button>
-        <button class="s-btn stop-wash" data-act="vac-stop" ${!vacOnline ? "disabled" : ""}>
-          <ha-icon icon="mdi:stop-circle-outline"></ha-icon>
+        <button class="s-btn stop-wash ${hasPend("act:vac-stop") ? "is-pending" : ""}" data-act="vac-stop" ${!vacOnline ? "disabled" : ""}>
+          ${tIcon("vac-stop", "mdi:stop-circle-outline")}
           <span>Stop Wash</span>
         </button>
       `;
     } else if (isWashPaused) {
       washControlsHtml = `
-        <button class="s-btn highlight" data-act="self-clean" ${!selfCleanAvail ? "disabled" : ""}>
-          <ha-icon icon="mdi:play-circle-outline"></ha-icon>
+        <button class="s-btn highlight ${hasPend("act:self-clean") ? "is-pending" : ""}" data-act="self-clean" ${!selfCleanAvail ? "disabled" : ""}>
+          ${tIcon("self-clean", "mdi:play-circle-outline")}
           <span>Resume Wash</span>
         </button>
-        <button class="s-btn stop-wash" data-act="vac-stop" ${!vacOnline ? "disabled" : ""}>
-          <ha-icon icon="mdi:stop-circle-outline"></ha-icon>
+        <button class="s-btn stop-wash ${hasPend("act:vac-stop") ? "is-pending" : ""}" data-act="vac-stop" ${!vacOnline ? "disabled" : ""}>
+          ${tIcon("vac-stop", "mdi:stop-circle-outline")}
           <span>Stop Wash</span>
         </button>
       `;
     } else {
       washControlsHtml = `
-        <button class="s-btn" data-act="self-clean" ${!selfCleanAvail ? "disabled" : ""}>
-          <ha-icon icon="mdi:water-sync"></ha-icon>
+        <button class="s-btn ${hasPend("act:self-clean") ? "is-pending" : ""}" data-act="self-clean" ${!selfCleanAvail ? "disabled" : ""}>
+          ${tIcon("self-clean", "mdi:water-sync")}
           <span>Wash Mops</span>
         </button>
       `;
@@ -2103,12 +2638,12 @@ class DreameLocalCard extends HTMLElement {
         </div>
         <div class="station-actions">
           ${washControlsHtml}
-          <button class="s-btn ${isDrying ? "highlight" : ""}" data-act="manual-drying" ${!dryingAvail ? "disabled" : ""}>
-            <ha-icon icon="${isDrying ? "mdi:fan-off" : "mdi:hair-dryer-outline"}"></ha-icon>
+          <button class="s-btn ${isDrying ? "highlight" : ""} ${hasPend("act:manual-drying") ? "is-pending" : ""}" data-act="manual-drying" ${!dryingAvail ? "disabled" : ""}>
+            ${tIcon("manual-drying", isDrying ? "mdi:fan-off" : "mdi:hair-dryer-outline")}
             <span>${escapeHtml(dryLabel)}</span>
           </button>
-          <button class="s-btn" data-act="auto-empty" ${!emptyAvail ? "disabled" : ""}>
-            <ha-icon icon="mdi:delete-empty-outline"></ha-icon>
+          <button class="s-btn ${hasPend("act:auto-empty") ? "is-pending" : ""}" data-act="auto-empty" ${!emptyAvail ? "disabled" : ""}>
+            ${tIcon("auto-empty", "mdi:delete-empty-outline")}
             <span>Empty</span>
           </button>
         </div>
@@ -2138,27 +2673,45 @@ class DreameLocalCard extends HTMLElement {
     const modeAvail = this._isAvail(ids.cleaningMode);
     const suctionAvail = this._isAvail(ids.suction);
     const humidityAvail = this._isAvail(ids.humidity);
+    const wetnessExists = Boolean(this._st(ids.wetness));
+    const wetnessAvail = this._isAvail(ids.wetness);
+    const wetInfo = describeWetnessLevel(this._currentWetnessLevel(ids, humidityVal), humidityVal);
+    const wetPct = (((wetInfo.level - 1) / 31) * 100).toFixed(1);
+    const wetPending = this._pendingOps.get("wetness");
     const tempExists = Boolean(this._st(ids.mopTemp));
     const routeExists = Boolean(this._st(ids.route));
     const tempAvail = this._isAvail(ids.mopTemp);
     const routeAvail = this._isAvail(ids.route);
 
-    const renderSeg = (eid, opts, current, avail, wrap2 = false) => `
+    const renderCtrlStatus = (eid, current) => {
+      const pend = this._pendingOps.get(`select:${eid}`);
+      if (pend) {
+        return `<span class="ctrl-pending"><span class="spin-ring sm"></span>${escapeHtml(prettyKey(pend.targetVal))}…</span>`;
+      }
+      return `<span>${escapeHtml(prettyKey(current))}</span>`;
+    };
+
+    const renderSeg = (eid, opts, current, avail, wrap2 = false) => {
+      const pend = this._pendingOps.get(`select:${eid}`);
+      const effKey = pend ? pend.targetVal : current;
+      return `
       <div class="seg-row ${wrap2 ? "wrap-2" : ""}">
         ${opts
-          .map(
-            (o) => `
-          <button class="seg-btn ${current === o.key ? "active" : ""}"
+          .map((o) => {
+            const isTargetPend = Boolean(pend && pend.targetVal === o.key);
+            return `
+          <button class="seg-btn ${effKey === o.key ? "active" : ""} ${isTargetPend ? "is-pending" : ""}"
                   data-select="${escapeHtml(eid)}"
                   data-opt="${escapeHtml(o.key)}"
                   ${!avail ? "disabled" : ""}>
-            ${o.icon ? `<ha-icon icon="${o.icon}"></ha-icon>` : ""}
+            ${isTargetPend ? `<span class="spin-ring sm"></span>` : o.icon ? `<ha-icon icon="${o.icon}"></ha-icon>` : ""}
             <span>${escapeHtml(o.label)}</span>
-          </button>`
-          )
+          </button>`;
+          })
           .join("")}
       </div>
     `;
+    };
 
     const settingsHtml = `
       <div class="panel">
@@ -2170,7 +2723,7 @@ class DreameLocalCard extends HTMLElement {
         ${
           this._st(ids.cleangenius)
             ? `<div class="ctrl-group">
-                <div class="ctrl-label"><span>CleanGenius</span></div>
+                <div class="ctrl-label"><span>CleanGenius</span>${this._pendingOps.has(`select:${ids.cleangenius}`) ? renderCtrlStatus(ids.cleangenius, geniusVal) : ""}</div>
                 ${renderSeg(ids.cleangenius, GENIUS_OPTS, geniusVal, geniusAvail)}
               </div>`
             : ""
@@ -2186,19 +2739,59 @@ class DreameLocalCard extends HTMLElement {
         }
 
         <div class="ctrl-group ${!modeAvail ? "dimmed" : ""}">
-          <div class="ctrl-label"><span>Mode</span><span>${escapeHtml(prettyKey(modeVal))}</span></div>
+          <div class="ctrl-label"><span>Mode</span>${renderCtrlStatus(ids.cleaningMode, modeVal)}</div>
           ${renderSeg(ids.cleaningMode, MODE_OPTS, modeVal, modeAvail, true)}
         </div>
 
         <div class="ctrl-group ${!suctionAvail ? "dimmed" : ""}">
-          <div class="ctrl-label"><span>Vacuum Strength</span><span>${escapeHtml(prettyKey(suctionVal))}</span></div>
+          <div class="ctrl-label"><span>Vacuum Strength</span>${renderCtrlStatus(ids.suction, suctionVal)}</div>
           ${renderSeg(ids.suction, SUCTION_OPTS, suctionVal, suctionAvail)}
         </div>
 
-        <div class="ctrl-group ${!humidityAvail ? "dimmed" : ""}">
-          <div class="ctrl-label"><span>Mop Humidity</span><span>${escapeHtml(prettyKey(humidityVal))}</span></div>
-          ${renderSeg(ids.humidity, HUMIDITY_OPTS, humidityVal, humidityAvail)}
-        </div>
+        ${
+          wetnessExists
+            ? `<div class="ctrl-group ${!wetnessAvail ? "dimmed" : ""}">
+                <div class="ctrl-label">
+                  <span>Mop Humidity</span>
+                  <span id="dlc-wet-readout" class="${wetPending ? "ctrl-pending" : ""}">${
+                    wetPending ? `<span class="spin-ring sm"></span>${escapeHtml(wetInfo.summary)}…` : escapeHtml(wetInfo.summary)
+                  }</span>
+                </div>
+                <div class="wet-control">
+                  <div class="wet-slider-row">
+                    <button class="wet-step-btn" data-wet-step="-1" title="Decrease mop humidity" aria-label="Decrease mop humidity" ${!wetnessAvail || wetInfo.level <= 1 ? "disabled" : ""}>−</button>
+                    <input
+                      id="dlc-wet-slider"
+                      class="wet-slider"
+                      type="range"
+                      min="1"
+                      max="32"
+                      step="1"
+                      value="${wetInfo.level}"
+                      style="--wet-pct: ${wetPct}%;"
+                      aria-label="Mop humidity level 1 to 32"
+                      ${!wetnessAvail ? "disabled" : ""}
+                    />
+                    <button class="wet-step-btn" data-wet-step="1" title="Increase mop humidity" aria-label="Increase mop humidity" ${!wetnessAvail || wetInfo.level >= 32 ? "disabled" : ""}>+</button>
+                  </div>
+                  <div class="seg-row wet-presets">
+                    ${WETNESS_PRESETS.map(
+                      (p) => `
+                      <button class="seg-btn ${wetInfo.band === p.band ? "active" : ""} ${wetInfo.level === p.level ? "exact" : ""} ${wetPending && wetPending.targetVal === p.level ? "is-pending" : ""}"
+                              data-wet-val="${p.level}"
+                              ${!wetnessAvail ? "disabled" : ""}>
+                        ${wetPending && wetPending.targetVal === p.level ? `<span class="spin-ring sm"></span>` : `<ha-icon icon="${p.icon}"></ha-icon>`}
+                        <span>${escapeHtml(p.label)}</span>
+                      </button>`
+                    ).join("")}
+                  </div>
+                </div>
+              </div>`
+            : `<div class="ctrl-group ${!humidityAvail ? "dimmed" : ""}">
+                <div class="ctrl-label"><span>Mop Humidity</span>${renderCtrlStatus(ids.humidity, humidityVal)}</div>
+                ${renderSeg(ids.humidity, HUMIDITY_OPTS, humidityVal, humidityAvail)}
+              </div>`
+        }
 
         ${
           tempExists || routeExists
@@ -2206,7 +2799,7 @@ class DreameLocalCard extends HTMLElement {
                 ${
                   tempExists
                     ? `<div class="ctrl-group ${!tempAvail ? "dimmed" : ""}">
-                        <div class="ctrl-label"><span>Mop Temp</span></div>
+                        <div class="ctrl-label"><span>Mop Temp</span>${this._pendingOps.has(`select:${ids.mopTemp}`) ? renderCtrlStatus(ids.mopTemp, tempVal) : ""}</div>
                         ${renderSeg(ids.mopTemp, TEMP_OPTS, tempVal, tempAvail)}
                       </div>`
                     : ""
@@ -2214,7 +2807,7 @@ class DreameLocalCard extends HTMLElement {
                 ${
                   routeExists
                     ? `<div class="ctrl-group ${!routeAvail ? "dimmed" : ""}">
-                        <div class="ctrl-label"><span>Route</span></div>
+                        <div class="ctrl-label"><span>Route</span>${this._pendingOps.has(`select:${ids.route}`) ? renderCtrlStatus(ids.route, routeVal) : ""}</div>
                         ${renderSeg(ids.route, ROUTE_OPTS, routeVal, routeAvail)}
                       </div>`
                     : ""
@@ -2224,6 +2817,14 @@ class DreameLocalCard extends HTMLElement {
         }
       </div>
     `;
+
+    const latestPending = this._latestPending();
+    const pendingHtml = latestPending
+      ? `<div class="pending-bar" role="status" aria-live="polite">
+          <span class="spin-ring"></span>
+          <span>Waiting for robot: ${escapeHtml(latestPending.label)}</span>
+        </div>`
+      : "";
 
     this._leftEl.innerHTML = `
       <div class="header">
@@ -2241,6 +2842,7 @@ class DreameLocalCard extends HTMLElement {
             : ""
         }
       </div>
+      ${pendingHtml}
       ${alertHtml}
       ${teleHtml}
       ${transportHtml}
@@ -2259,44 +2861,117 @@ class DreameLocalCard extends HTMLElement {
       return;
     }
 
+    if (btn.dataset.wetVal) {
+      this._commitWetness(Number(btn.dataset.wetVal));
+      return;
+    }
+
+    if (btn.dataset.wetStep) {
+      const slider = this._leftEl?.querySelector("#dlc-wet-slider");
+      const cur = slider ? Number(slider.value) : this._currentWetnessLevel(ids, null);
+      this._commitWetness(cur + Number(btn.dataset.wetStep));
+      return;
+    }
+
     switch (btn.dataset.act) {
-      case "vac-start":
-        if (this._st(ids.vacuum)?.state !== "paused") {
+      case "vac-start": {
+        const wasPaused = this._st(ids.vacuum)?.state === "paused" || this._val(ids.baseStatus) === "paused";
+        if (!wasPaused) {
           this._liveTrail = [];
+          this._cachedPath = [];
         }
         this._call("vacuum", "start", { entity_id: ids.vacuum });
-        this._toast("Starting…");
+        this._setPending("act:vac-start", {
+          label: wasPaused ? "Resuming cleaning…" : "Starting cleaning…",
+          check: () => this._st(ids.vacuum)?.state === "cleaning" || this._val(ids.baseStatus) === "washing",
+        });
         break;
+      }
       case "vac-pause":
         this._call("vacuum", "pause", { entity_id: ids.vacuum });
+        this._setPending("act:vac-pause", {
+          label: "Pausing…",
+          check: () => this._st(ids.vacuum)?.state === "paused" || this._val(ids.baseStatus) === "paused",
+        });
         break;
       case "vac-stop":
         this._call("vacuum", "stop", { entity_id: ids.vacuum });
-        this._toast("Stopping…");
+        this._setPending("act:vac-stop", {
+          label: "Stopping task…",
+          check: () => {
+            const s = this._st(ids.vacuum)?.state;
+            const b = this._val(ids.baseStatus) || "idle";
+            return (s === "idle" || s === "docked" || s === "paused") && b !== "washing" && b !== "clean_add_water" && b !== "drying";
+          },
+        });
         break;
       case "vac-dock":
         this._call("vacuum", "return_to_base", { entity_id: ids.vacuum });
-        this._toast("Returning to dock…");
+        this._setPending("act:vac-dock", {
+          label: "Returning to dock…",
+          check: () => {
+            const s = this._st(ids.vacuum)?.state;
+            return s === "returning" || s === "docked";
+          },
+        });
         break;
       case "vac-locate":
         this._call("vacuum", "locate", { entity_id: ids.vacuum });
-        this._toast("Locating robot…");
+        this._setPending("act:vac-locate", {
+          label: "Playing locate chime…",
+          timeoutMs: 2500,
+          check: () => false,
+        });
         break;
-      case "self-clean":
-        this._press(ids.selfCleanBtn, "Toggling mop wash…");
+      case "self-clean": {
+        const prevBase = this._val(ids.baseStatus) || "idle";
+        const prevRaw = this._val(ids.state) || "";
+        this._press(ids.selfCleanBtn);
+        this._setPending("act:self-clean", {
+          label: prevBase === "washing" ? "Pausing mop wash…" : prevBase === "paused" ? "Resuming mop wash…" : "Starting mop wash…",
+          check: () => (this._val(ids.baseStatus) || "idle") !== prevBase || (this._val(ids.state) || "") !== prevRaw,
+        });
         break;
-      case "manual-drying":
-        this._press(ids.manualDryingBtn, "Toggling mop drying…");
+      }
+      case "manual-drying": {
+        const prevBase = this._val(ids.baseStatus) || "idle";
+        const wasDrying = prevBase === "drying" || this._val(ids.state) === "drying";
+        this._press(ids.manualDryingBtn);
+        this._setPending("act:manual-drying", {
+          label: wasDrying ? "Stopping mop drying…" : "Starting mop drying…",
+          check: () => {
+            const nowDrying = (this._val(ids.baseStatus) || "idle") === "drying" || this._val(ids.state) === "drying";
+            return nowDrying !== wasDrying;
+          },
+        });
         break;
+      }
       case "auto-empty":
-        this._press(ids.autoEmptyBtn, "Starting auto-empty…");
+        this._press(ids.autoEmptyBtn);
+        this._setPending("act:auto-empty", {
+          label: "Starting auto-empty…",
+          timeoutMs: 7000,
+          check: () => this._val(ids.autoEmptyStatus) === "active",
+        });
         break;
       case "clear-warning":
         this._press(ids.clearWarningBtn, "Warning cleared");
+        this._setPending("act:clear-warning", {
+          label: "Clearing warning…",
+          timeoutMs: 5000,
+          check: () => this._st(ids.problem)?.state !== "on",
+        });
         break;
-      case "skip-room":
-        this._press(ids.skipAreaBtn, "Skipping current room…");
+      case "skip-room": {
+        const prevRoom = this._val(ids.currentRoom);
+        this._press(ids.skipAreaBtn);
+        this._setPending("act:skip-room", {
+          label: "Skipping current room…",
+          timeoutMs: 6000,
+          check: () => this._val(ids.currentRoom) !== prevRoom,
+        });
         break;
+      }
     }
   }
 
@@ -2326,7 +3001,7 @@ class DreameLocalCard extends HTMLElement {
           .sort()
           .map((k) => {
             const r = attrs.rooms[k];
-            return `${k}:${r?.name ?? ""}:${r?.type ?? ""}:${r?.material ?? ""}:${r?.direction ?? ""}`;
+            return `${k}:${r?.name ?? ""}:${r?.type ?? ""}:${r?.material ?? ""}:${r?.direction ?? ""}:${r?.hidden ? 1 : 0}`;
           })
           .join(",")
       : "";
@@ -2671,21 +3346,30 @@ class DreameLocalCard extends HTMLElement {
         else if (r.floorMaterial === "carpet") hasCarpet = true;
       }
     }
+    const effPath = this._effectivePath(camAttrs);
     const hasPath =
       this._showPath &&
-      ((Array.isArray(camAttrs.path) && camAttrs.path.length > 0) || this._liveTrail.length >= 2);
+      ((Array.isArray(effPath) && effPath.length > 0) || this._liveTrail.length >= 2);
+    const obsCount = Array.isArray(camAttrs.obstacles) ? camAttrs.obstacles.length : 0;
 
     const legendItems = [];
     if (hasWood) legendItems.push(`<span class="legend-chip"><span class="swatch wood"></span>Wood</span>`);
     if (hasTile) legendItems.push(`<span class="legend-chip"><span class="swatch tile"></span>Tile</span>`);
     if (hasCarpet) legendItems.push(`<span class="legend-chip"><span class="swatch carpet"></span>Carpet</span>`);
     if (hasPath) legendItems.push(`<span class="legend-chip"><span class="swatch path"></span>Path</span>`);
+    if (obsCount > 0) legendItems.push(`<span class="legend-chip"><span class="swatch obstacle"></span>Obstacles (${obsCount})</span>`);
 
+    const latestPend = this._latestPending();
     this._mapHudEl.innerHTML = `
       <div class="hud-status">
-        <span class="hud-pulse ${snap.active ? "active" : ""}" style="background:${snap.color};color:${snap.color}"></span>
-        <span class="hud-headline">${escapeHtml(snap.headline)}</span>
-        ${snap.sub ? `<span class="hud-sub">· ${escapeHtml(snap.sub)}</span>` : ""}
+        ${
+          latestPend
+            ? `<span class="spin-ring sm" style="color:var(--dlc-accent)"></span>
+               <span class="hud-headline" style="color:var(--dlc-accent)">Waiting: ${escapeHtml(latestPend.label)}</span>`
+            : `<span class="hud-pulse ${snap.active ? "active" : ""}" style="background:${snap.color};color:${snap.color}"></span>
+               <span class="hud-headline">${escapeHtml(snap.headline)}</span>
+               ${snap.sub ? `<span class="hud-sub">· ${escapeHtml(snap.sub)}</span>` : ""}`
+        }
       </div>
       <div class="hud-right">
         ${floorHtml}
@@ -2704,15 +3388,20 @@ class DreameLocalCard extends HTMLElement {
     this._dragZone = null;
     this._pinTarget = null;
     this._liveTrail = [];
+    this._cachedPath = [];
+    this._cachedPathMapId = mapId;
     this._zoom = 1;
     this._panX = 0;
     this._panY = 0;
+    const labelName = floorName || `Map ${mapId}`;
     this._sendVacCommand("selected_map", { map_id: mapId });
-    this._toast(`Switching to ${floorName || `Map ${mapId}`}…`);
+    this._setPending("map:floor", {
+      label: `Switching floor to ${labelName}…`,
+      timeoutMs: 15000,
+      check: () => this._st(this._ids?.map)?.attributes?.map_id === mapId,
+    });
     this._paintFloorCanvas();
     this._renderMapOverlay();
-    this._renderMapHud();
-    this._renderMapBars();
   }
 
   _onFloorSelectChange(e) {
@@ -2838,7 +3527,7 @@ class DreameLocalCard extends HTMLElement {
     const isMoving = vacState === "cleaning" || vacState === "returning";
     if (this._showPath) {
       const polylines = normalizePathPolylines(
-        camAttrs.path,
+        this._effectivePath(camAttrs),
         this._liveTrail,
         this._affine,
         crop,
@@ -3004,6 +3693,22 @@ class DreameLocalCard extends HTMLElement {
       `);
     }
 
+    // 6.5. AI Obstacle Detection Pins
+    const obstacles = normalizeObstacles(camAttrs.obstacles, this._affine, crop);
+    this._renderedObstacles = obstacles;
+    for (const ob of obstacles) {
+      const tip = `${ob.label}${ob.confidence ? ` (${ob.confidence}%)` : ""}`;
+      parts.push(`
+        <g transform="translate(${ob.cx.toFixed(1)}, ${ob.cy.toFixed(1)}) scale(${(u * 0.96).toFixed(2)})" filter="url(#dlc-shadow)">
+          <title>${escapeHtml(tip)}</title>
+          <circle cx="0" cy="0" r="8.2" fill="${ob.color}" stroke="#ffffff" stroke-width="1.5"/>
+          <g style="color:#ffffff" transform="scale(0.95)">
+            ${obstacleIconSvgPath(ob.icon)}
+          </g>
+        </g>
+      `);
+    }
+
     // 7. Base Station / Charger Dock Marker
     const ch = camAttrs.charger_position;
     if (ch && typeof ch.x === "number" && typeof ch.y === "number") {
@@ -3098,7 +3803,9 @@ class DreameLocalCard extends HTMLElement {
         <button class="icon-btn" data-tool="zoom-in" title="Zoom in"><ha-icon icon="mdi:plus"></ha-icon></button>
         <button class="icon-btn" data-tool="zoom-out" title="Zoom out"><ha-icon icon="mdi:minus"></ha-icon></button>
         <button class="icon-btn" data-tool="zoom-reset" title="Reset view"><ha-icon icon="mdi:fit-to-screen-outline"></ha-icon></button>
-        <button class="icon-btn" data-tool="refresh-map" title="Request live map"><ha-icon icon="mdi:refresh"></ha-icon></button>
+        <button class="icon-btn ${this._pendingOps.has("map:refresh") ? "on" : ""}" data-tool="refresh-map" title="Request live map">
+          ${this._pendingOps.has("map:refresh") ? `<span class="spin-ring sm"></span>` : `<ha-icon icon="mdi:refresh"></ha-icon>`}
+        </button>
       </div>
     `;
 
@@ -3115,31 +3822,36 @@ class DreameLocalCard extends HTMLElement {
 
     if (this._mapMode === "rooms") {
       const cnt = this._selectedRooms.length;
+      const runPend = this._pendingOps.has("map:run-rooms");
       this._mapBottomEl.innerHTML = `
         <span class="map-hint">${cnt ? `${cnt} room${cnt > 1 ? "s" : ""} selected` : "Tap rooms on map to clean"}</span>
         <div class="map-bar-actions">
           ${repHtml}
           ${cnt ? `<button class="action-pill ghost" data-mact="clear-rooms">Clear</button>` : ""}
-          <button class="action-pill" data-mact="run-rooms" ${!cnt ? "disabled" : ""}>
-            <ha-icon icon="mdi:play"></ha-icon><span>Clean${cnt ? ` (${cnt})` : ""}</span>
+          <button class="action-pill ${runPend ? "is-pending" : ""}" data-mact="run-rooms" ${!cnt ? "disabled" : ""}>
+            ${runPend ? `<span class="spin-ring sm"></span>` : `<ha-icon icon="mdi:play"></ha-icon>`}
+            <span>${runPend ? "Starting…" : `Clean${cnt ? ` (${cnt})` : ""}`}</span>
           </button>
         </div>
       `;
     } else if (this._mapMode === "zone") {
       const cnt = this._zones.length;
+      const runPend = this._pendingOps.has("map:run-zones");
       this._mapBottomEl.innerHTML = `
         <span class="map-hint">${cnt ? `${cnt}/${MAX_ZONES} zone${cnt > 1 ? "s" : ""}` : "Drag on map to draw zone"}</span>
         <div class="map-bar-actions">
           ${repHtml}
           ${cnt ? `<button class="action-pill ghost" data-mact="undo-zone">Undo</button>` : ""}
           ${cnt ? `<button class="action-pill ghost" data-mact="clear-zones">Clear</button>` : ""}
-          <button class="action-pill" data-mact="run-zones" ${!cnt ? "disabled" : ""}>
-            <ha-icon icon="mdi:play"></ha-icon><span>Clean Zone${cnt > 1 ? "s" : ""}</span>
+          <button class="action-pill ${runPend ? "is-pending" : ""}" data-mact="run-zones" ${!cnt ? "disabled" : ""}>
+            ${runPend ? `<span class="spin-ring sm"></span>` : `<ha-icon icon="mdi:play"></ha-icon>`}
+            <span>${runPend ? "Starting…" : `Clean Zone${cnt > 1 ? "s" : ""}`}</span>
           </button>
         </div>
       `;
     } else {
       const hasPin = Boolean(this._pinTarget);
+      const runPend = this._pendingOps.has("map:run-goto");
       this._mapBottomEl.innerHTML = `
         <span class="map-hint">${
           hasPin
@@ -3148,8 +3860,9 @@ class DreameLocalCard extends HTMLElement {
         }</span>
         <div class="map-bar-actions">
           ${hasPin ? `<button class="action-pill ghost" data-mact="clear-pin">Clear</button>` : ""}
-          <button class="action-pill" data-mact="run-goto" ${!hasPin ? "disabled" : ""}>
-            <ha-icon icon="mdi:send"></ha-icon><span>Go Here</span>
+          <button class="action-pill ${runPend ? "is-pending" : ""}" data-mact="run-goto" ${!hasPin ? "disabled" : ""}>
+            ${runPend ? `<span class="spin-ring sm"></span>` : `<ha-icon icon="mdi:send"></ha-icon>`}
+            <span>${runPend ? "Sending…" : "Go Here"}</span>
           </button>
         </div>
       `;
@@ -3206,10 +3919,16 @@ class DreameLocalCard extends HTMLElement {
         this._panY = 0;
         this._applyViewportTransform();
         return;
-      case "refresh-map":
+      case "refresh-map": {
+        const prevUpdated = this._st(this._ids?.map)?.last_updated;
         this._sendVacCommand("request_map");
-        this._toast("Requested map refresh");
+        this._setPending("map:refresh", {
+          label: "Requesting live map…",
+          timeoutMs: 8000,
+          check: () => Boolean(this._ids && this._st(this._ids.map)?.last_updated !== prevUpdated),
+        });
         return;
+      }
     }
 
     switch (btn.dataset.mact) {
@@ -3222,11 +3941,16 @@ class DreameLocalCard extends HTMLElement {
       case "run-rooms":
         if (this._selectedRooms.length > 0) {
           this._liveTrail = [];
+          this._cachedPath = [];
+          const cnt = this._selectedRooms.length;
           this._sendVacCommand("clean_segment", {
             segments: this._selectedRooms.slice(),
             repeats: this._repeats,
           });
-          this._toast(`Cleaning ${this._selectedRooms.length} room(s)…`);
+          this._setPending("map:run-rooms", {
+            label: `Starting ${cnt} room${cnt > 1 ? "s" : ""} clean…`,
+            check: () => this._st(this._ids?.vacuum)?.state === "cleaning" || this._val(this._ids?.baseStatus) === "washing",
+          });
         }
         break;
       case "undo-zone":
@@ -3242,11 +3966,16 @@ class DreameLocalCard extends HTMLElement {
       case "run-zones":
         if (this._zones.length > 0) {
           this._liveTrail = [];
+          this._cachedPath = [];
+          const cnt = this._zones.length;
           this._sendVacCommand("clean_zone", {
             zones: this._zones.map((z) => z.mm),
             repeats: this._repeats,
           });
-          this._toast(`Cleaning ${this._zones.length} zone(s)…`);
+          this._setPending("map:run-zones", {
+            label: `Starting ${cnt} zone${cnt > 1 ? "s" : ""} clean…`,
+            check: () => this._st(this._ids?.vacuum)?.state === "cleaning" || this._val(this._ids?.baseStatus) === "washing",
+          });
         }
         break;
       case "clear-pin":
@@ -3261,7 +3990,14 @@ class DreameLocalCard extends HTMLElement {
             x: this._pinTarget.mm.x,
             y: this._pinTarget.mm.y,
           });
-          this._toast("Sending robot to target…");
+          this._setPending("map:run-goto", {
+            label: "Sending robot to pin…",
+            check: () => {
+              const vs = this._st(this._ids?.vacuum)?.state;
+              const rs = this._val(this._ids?.state) || "";
+              return vs === "cleaning" || rs === "going_to_target" || rs === "cruising";
+            },
+          });
         }
         break;
     }
@@ -3407,6 +4143,20 @@ class DreameLocalCard extends HTMLElement {
         const pt = this._clientToImagePx(e.clientX, e.clientY);
         if (!pt || !pt.inCrop) return;
 
+        // Tap-to-inspect detected AI obstacles on mobile & desktop
+        if (this._renderedObstacles && this._renderedObstacles.length > 0) {
+          const { crop } = this._mapData;
+          const diag = Math.hypot(crop.w, crop.h);
+          const u = Math.max(0.55, Math.min(2.6, diag / 440));
+          const cx = pt.x - crop.x;
+          const cy = pt.y - crop.y;
+          const hitOb = this._renderedObstacles.find((ob) => Math.hypot(ob.cx - cx, ob.cy - cy) <= 10.5 * u);
+          if (hitOb) {
+            this._toast(`Detected: ${hitOb.label}${hitOb.confidence ? ` (${hitOb.confidence}%)` : ""}`);
+            return;
+          }
+        }
+
         if (this._mapMode === "rooms") {
           const rid = this._roomAtImagePx(pt);
           if (rid) {
@@ -3445,7 +4195,9 @@ DreameLocalCard._pure = {
   buildCarpetMask,
   normalizePathPolylines,
   describeRobotMapStatus,
+  describeWetnessLevel,
   normalizeSavedMaps,
+  normalizeObstacles,
   segmentRoomsFromRgba,
   prettyKey,
 };
